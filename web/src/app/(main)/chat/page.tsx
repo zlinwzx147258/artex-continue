@@ -58,7 +58,7 @@ import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
-import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
+import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile, TaskMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 // fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
@@ -351,13 +351,22 @@ function LLMProfileRow({
 // header, centered empty state, composer) with NO conversation created yet. The
 // conversation is created lazily on the first send (ChatGPT-style), then the
 // parent switches to the real ChatView.
+interface DraftPromptPreset {
+  key: string;
+  content: string;
+  mode: TaskMode;
+  name: string;
+}
+
 function DraftChat({
   agents,
   profiles,
+  initialPreset,
   onStarted,
 }: {
   agents: Agent[];
   profiles: LLMProfile[];
+  initialPreset?: DraftPromptPreset | null;
   onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
 }) {
   const [agentKey, setAgentKey] = React.useState("");
@@ -365,11 +374,34 @@ function DraftChat({
   const [input, setInput] = React.useState("");
   const [sending, setSending] = React.useState(false);
   const [uploading, setUploading] = React.useState(false);
+  const appliedPresetContentRef = React.useRef("");
+  const appliedPresetAgentRef = React.useRef("");
 
-  // default the agent to Auto once agents load.
+  // Prefill draft composer when arriving from /system/prompts?preset_id=...
   React.useEffect(() => {
+    if (!initialPreset || appliedPresetContentRef.current === initialPreset.key) return;
+    appliedPresetContentRef.current = initialPreset.key;
+    setInput(initialPreset.content);
+  }, [initialPreset]);
+
+  // Select the most appropriate agent for the preset (or default to Auto once agents load).
+  React.useEffect(() => {
+    if (agents.length === 0) return;
+    if (initialPreset && appliedPresetAgentRef.current !== initialPreset.key) {
+      appliedPresetAgentRef.current = initialPreset.key;
+      const preferred =
+        initialPreset.mode === "general"
+          ? (agents.find((a) => a.key === "general_assistant")?.key ??
+            agents.find((a) => a.key === "auto")?.key ??
+            agents[0].key)
+          : (agents.find((a) => a.key === "pentest")?.key ??
+            agents.find((a) => a.key === "auto")?.key ??
+            agents[0].key);
+      setAgentKey(preferred);
+      return;
+    }
     if (!agentKey && agents.some((a) => a.key === "auto")) setAgentKey("auto");
-  }, [agentKey, agents]);
+  }, [agentKey, agents, initialPreset]);
 
   const agent = agents.find((a) => a.key === agentKey);
 
@@ -1053,6 +1085,7 @@ export default function ChatPage() {
   const [convs, setConvs] = React.useState<Conversation[]>([]);
   const [agentFilter, setAgentFilter] = React.useState<string | null>(null);
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
+  const [draftPreset, setDraftPreset] = React.useState<DraftPromptPreset | null>(null);
   const [sourceRequested, setSourceRequested] = React.useState(false);
   const [convsLoaded, setConvsLoaded] = React.useState(false);
   const selectConversation = React.useCallback((id: number | null) => {
@@ -1166,6 +1199,43 @@ export default function ChatPage() {
     const c = params.get("c");
     const id = c ? Number(c) : NaN;
     if (Number.isFinite(id)) setSelectedId(id);
+  }, []);
+
+  // Deep-link prefill from /system/prompts (?preset_id=<id>): loads the prompt
+  // template into DraftChat and strips preset_id from the URL once consumed.
+  React.useEffect(() => {
+    const url = new URL(window.location.href);
+    const rawPreset = url.searchParams.get("preset_id");
+    const presetId = rawPreset ? Number(rawPreset) : Number.NaN;
+    if (!Number.isInteger(presetId) || presetId <= 0) return;
+
+    url.searchParams.delete("preset_id");
+    window.history.replaceState(null, "", url);
+
+    const ac = new AbortController();
+    api
+      .getPromptTemplate(presetId, ac.signal)
+      .then((tpl) => {
+        if (ac.signal.aborted) return;
+        setSelectedId(null);
+        setSourceRequested(false);
+        setDraftPreset({
+          key: `${tpl.id}-${Date.now()}`,
+          content: tpl.content,
+          mode: tpl.mode,
+          name: tpl.name,
+        });
+        toast.success(`已载入提示词模板「${tpl.name}」`);
+      })
+      .catch((err) => {
+        if (ac.signal.aborted) return;
+        if (err instanceof Error && err.name === "AbortError") return;
+        toast.error(`载入提示词模板失败：${err instanceof Error ? err.message : String(err)}`);
+      });
+
+    return () => {
+      ac.abort();
+    };
   }, []);
   // Mirror the current selection into the URL (replaceState → no history spam). A
   // selectedId with no matching conversation (e.g. a stale ?c=, or a just-created
@@ -1528,6 +1598,7 @@ export default function ChatPage() {
             <DraftChat
               agents={chatAgents}
               profiles={profiles}
+              initialPreset={draftPreset}
               onStarted={(c, pending) => {
                 if (agentFilter !== null && agentFilter !== c.agent_key) changeAgentFilter(null);
                 // Insert the new conversation immediately so `selected` resolves to

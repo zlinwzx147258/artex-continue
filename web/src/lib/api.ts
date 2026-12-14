@@ -72,6 +72,14 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  PromptPack,
+  PromptPackImportRequest,
+  PromptPackImportResult,
+  PromptPreviewResult,
+  PromptRollbackResult,
+  PromptsOverview,
+  PromptTemplate,
+  PromptTemplateInput,
   PromptVar,
   PromptVersion,
   SessionTokenUsage,
@@ -392,10 +400,15 @@ export const api = {
   health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
 
   // ---- auth ----
-  authStatus: () => get<{ initialized: boolean }>("/auth/status"),
+  authStatus: () => get<{ initialized: boolean; default_task_mode?: TaskMode }>("/auth/status"),
   login: (username: string, password: string) =>
     post<{ token: string }>("/auth/login", { username, password }, { skipAuthRedirect: true }),
-  initPassword: (password: string) => post<{ token: string }>("/auth/init", { password }),
+  initPassword: (password: string, defaultTaskMode?: TaskMode) =>
+    post<{ token: string; default_task_mode?: TaskMode }>(
+      "/auth/init",
+      defaultTaskMode ? { password, default_task_mode: defaultTaskMode } : { password },
+    ),
+  authInit: (password: string, defaultTaskMode?: TaskMode) => api.initPassword(password, defaultTaskMode),
   changePassword: (oldPassword: string, newPassword: string) =>
     post<{ ok: boolean }>(
       "/auth/change-password",
@@ -1216,7 +1229,7 @@ export const api = {
 
   // ---- agents ----
   agents: () => get<{ agents: Agent[] }>("/agents").then((r) => arr(r.agents)),
-  getAgent: (key: string) => get<AgentDetail>(`/agents/${encodeURIComponent(key)}`),
+  getAgent: (key: string, signal?: AbortSignal) => http<AgentDetail>(`/agents/${encodeURIComponent(key)}`, { signal }),
   createAgent: (key: string, name: string, description = "") => post<Agent>("/agents", { key, name, description }),
   updateAgent: (key: string, name: string, description = "") =>
     patch<{ ok: boolean }>(`/agents/${encodeURIComponent(key)}`, { name, description }),
@@ -1299,10 +1312,88 @@ export const api = {
     get<{ versions: PromptVersion[] }>(`/agents/${encodeURIComponent(key)}/prompts`).then((r) => arr(r.versions)),
   agentVariables: (key: string) =>
     get<{ variables: PromptVar[] }>(`/agents/${encodeURIComponent(key)}/variables`).then((r) => arr(r.variables)),
-  previewAgentPrompt: (key: string, template: string, sample?: Record<string, string>) =>
-    post<{ rendered: string; error?: string }>(`/agents/${encodeURIComponent(key)}/prompt/preview`, {
-      template,
-      sample,
+  previewAgentPrompt: (key: string, template: string, sample?: Record<string, string>, signal?: AbortSignal) =>
+    http<PromptPreviewResult>(`/agents/${encodeURIComponent(key)}/prompt/preview`, {
+      method: "POST",
+      body: JSON.stringify({ template, sample }),
+      signal,
+    }),
+  rollbackAgentPrompt: (key: string, version: number, signal?: AbortSignal) =>
+    http<PromptRollbackResult>(`/agents/${encodeURIComponent(key)}/prompt/rollback`, {
+      method: "POST",
+      body: JSON.stringify({ version }),
+      signal,
+    }),
+
+  // ---- dual-mode prompt management (F404) ----
+  promptsOverview: (mode: TaskMode | "all" = "all", signal?: AbortSignal) =>
+    http<PromptsOverview>(`/prompts/overview?mode=${encodeURIComponent(mode)}`, { signal }).then((r) => ({
+      ...r,
+      agents: arr(r.agents),
+    })),
+  resetJudgePrompt: (signal?: AbortSignal) =>
+    http<{ ok: boolean; prompt: string; default_prompt: string; is_customized: boolean }>("/prompts/judge/reset", {
+      method: "POST",
+      body: JSON.stringify({}),
+      signal,
+    }),
+  promptTemplates: (
+    params?: { mode?: TaskMode | "all"; category?: string; tag?: string; q?: string },
+    signal?: AbortSignal,
+  ) => {
+    const sp = new URLSearchParams();
+    if (params?.mode) sp.set("mode", params.mode);
+    if (params?.category) sp.set("category", params.category);
+    if (params?.tag) sp.set("tag", params.tag);
+    if (params?.q?.trim()) sp.set("q", params.q.trim());
+    const qs = sp.toString();
+    return http<{ templates: PromptTemplate[] }>(`/prompt-templates${qs ? `?${qs}` : ""}`, { signal }).then((r) =>
+      arr(r.templates),
+    );
+  },
+  getPromptTemplate: (id: number, signal?: AbortSignal) =>
+    http<PromptTemplate>(`/prompt-templates/${encodeURIComponent(String(id))}`, { signal }),
+  createPromptTemplate: (input: PromptTemplateInput, signal?: AbortSignal) =>
+    http<PromptTemplate>("/prompt-templates", {
+      method: "POST",
+      body: JSON.stringify(input),
+      signal,
+    }),
+  updatePromptTemplate: (id: number, input: Partial<PromptTemplateInput>, signal?: AbortSignal) =>
+    http<PromptTemplate>(`/prompt-templates/${encodeURIComponent(String(id))}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+      signal,
+    }),
+  deletePromptTemplate: (id: number, signal?: AbortSignal) =>
+    http<{ deleted: number }>(`/prompt-templates/${encodeURIComponent(String(id))}`, {
+      method: "DELETE",
+      signal,
+    }),
+  duplicatePromptTemplate: (id: number, name?: string, signal?: AbortSignal) =>
+    http<PromptTemplate>(`/prompt-templates/${encodeURIComponent(String(id))}/duplicate`, {
+      method: "POST",
+      body: JSON.stringify(name ? { name } : {}),
+      signal,
+    }),
+  resetPromptTemplate: (id: number, signal?: AbortSignal) =>
+    http<PromptTemplate>(`/prompt-templates/${encodeURIComponent(String(id))}/reset`, {
+      method: "POST",
+      body: JSON.stringify({}),
+      signal,
+    }),
+  exportPrompts: (params?: { mode?: TaskMode | "all"; include_builtin_templates?: boolean }, signal?: AbortSignal) => {
+    const sp = new URLSearchParams();
+    if (params?.mode) sp.set("mode", params.mode);
+    if (params?.include_builtin_templates) sp.set("include_builtin_templates", "true");
+    const qs = sp.toString();
+    return http<PromptPack>(`/prompts/export${qs ? `?${qs}` : ""}`, { signal });
+  },
+  importPrompts: (req: PromptPackImportRequest, signal?: AbortSignal) =>
+    http<PromptPackImportResult>("/prompts/import", {
+      method: "POST",
+      body: JSON.stringify(req),
+      signal,
     }),
   getAgentVisibility: (key: string) =>
     get<{ mcp: number[]; skill: string[] }>(`/agents/${encodeURIComponent(key)}/visibility`),

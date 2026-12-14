@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -847,15 +848,29 @@ func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
 	return ver, nil
 }
 
+var ErrPromptVersionNotFound = errors.New("prompt version not found")
+
 type PromptVersion struct {
 	Version   int       `json:"version"`
 	Template  string    `json:"template_text"`
 	Note      string    `json:"note,omitempty"`
+	UpdatedBy string    `json:"updated_by,omitempty"`
 	CreatedAt time.Time `json:"ts"`
 }
 
+// AgentPromptState is a single-query summary of an agent's active system prompt
+// and version count (avoids N+1 in GET /api/prompts/overview).
+type AgentPromptState struct {
+	AgentID         int64      `json:"agent_id"`
+	AgentKey        string     `json:"agent_key"`
+	CurrentVersion  int        `json:"current_version"`
+	CurrentTemplate string     `json:"current_template"`
+	VersionCount    int        `json:"version_count"`
+	UpdatedAt       *time.Time `json:"updated_at,omitempty"`
+}
+
 func (d *DB) ListPromptVersions(agentID int64) ([]PromptVersion, error) {
-	rows, err := d.Query(`SELECT version,template_text,COALESCE(note,''),created_at FROM agent_prompts WHERE agent_id=$1 ORDER BY version DESC`, agentID)
+	rows, err := d.Query(`SELECT version, template_text, COALESCE(note,''), COALESCE(updated_by,''), created_at FROM agent_prompts WHERE agent_id=$1 ORDER BY version DESC`, agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -863,10 +878,114 @@ func (d *DB) ListPromptVersions(agentID int64) ([]PromptVersion, error) {
 	out := []PromptVersion{}
 	for rows.Next() {
 		var v PromptVersion
-		if err := rows.Scan(&v.Version, &v.Template, &v.Note, &v.CreatedAt); err != nil {
+		if err := rows.Scan(&v.Version, &v.Template, &v.Note, &v.UpdatedBy, &v.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// GetPromptVersion fetches a specific historical version of an agent's prompt,
+// returning ErrPromptVersionNotFound when no row matches (agentID, version).
+func (d *DB) GetPromptVersion(agentID int64, version int) (*PromptVersion, error) {
+	if agentID <= 0 || version <= 0 {
+		return nil, ErrPromptVersionNotFound
+	}
+	var v PromptVersion
+	err := d.QueryRow(`SELECT version, template_text, COALESCE(note,''), COALESCE(updated_by,''), created_at FROM agent_prompts WHERE agent_id=$1 AND version=$2`,
+		agentID, version).Scan(&v.Version, &v.Template, &v.Note, &v.UpdatedBy, &v.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrPromptVersionNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+// RollbackPrompt appends a new prompt version copying targetVersion's template_text
+// and points agents.current_prompt_id at the new row inside one transaction.
+func (d *DB) RollbackPrompt(agentID int64, targetVersion int, by string) (newVersion int, templateText string, err error) {
+	if agentID <= 0 || targetVersion <= 0 {
+		return 0, "", ErrPromptVersionNotFound
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, "", err
+	}
+	defer tx.Rollback()
+
+	var lockedID int64
+	if err := tx.QueryRow(`SELECT id FROM agents WHERE id=$1 FOR UPDATE`, agentID).Scan(&lockedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, "", ErrPromptVersionNotFound
+		}
+		return 0, "", err
+	}
+	if err := tx.QueryRow(`SELECT template_text FROM agent_prompts WHERE agent_id=$1 AND version=$2`, agentID, targetVersion).Scan(&templateText); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, "", ErrPromptVersionNotFound
+		}
+		return 0, "", err
+	}
+	if err := tx.QueryRow(`SELECT COALESCE(max(version),0)+1 FROM agent_prompts WHERE agent_id=$1`, agentID).Scan(&newVersion); err != nil {
+		return 0, "", err
+	}
+	note := fmt.Sprintf("回滚至 v%d", targetVersion)
+	actor := strings.TrimSpace(utf8Clean(by))
+	if actor == "" {
+		actor = "ui"
+	}
+	var pid int64
+	if err := tx.QueryRow(`INSERT INTO agent_prompts(agent_id, version, template_text, note, updated_by) VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,'')) RETURNING id`,
+		agentID, newVersion, templateText, note, actor).Scan(&pid); err != nil {
+		return 0, "", err
+	}
+	if _, err := tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); err != nil {
+		return 0, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, "", err
+	}
+	// F123: invalidate AFTER commit — writes agents.current_prompt_id.
+	d.InvalidateAgentCache()
+	return newVersion, templateText, nil
+}
+
+// ListAgentPromptStates returns every agent's active system prompt and total
+// version count in a single LEFT JOIN query (zero N+1), keyed by agent_key.
+func (d *DB) ListAgentPromptStates() (map[string]AgentPromptState, error) {
+	rows, err := d.Query(`
+SELECT a.id, a.key,
+       COALESCE(cur.version, 0),
+       COALESCE(cur.template_text, ''),
+       COALESCE(cnt.ver_count, 0),
+       cur.created_at
+FROM agents a
+LEFT JOIN agent_prompts cur ON cur.id = a.current_prompt_id
+LEFT JOIN (
+    SELECT agent_id, count(*)::int AS ver_count
+    FROM agent_prompts
+    GROUP BY agent_id
+) cnt ON cnt.agent_id = a.id
+ORDER BY a.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]AgentPromptState)
+	for rows.Next() {
+		var s AgentPromptState
+		var updatedAt sql.NullTime
+		if err := rows.Scan(&s.AgentID, &s.AgentKey, &s.CurrentVersion, &s.CurrentTemplate, &s.VersionCount, &updatedAt); err != nil {
+			return nil, err
+		}
+		if updatedAt.Valid {
+			t := updatedAt.Time
+			s.UpdatedAt = &t
+		}
+		out[s.AgentKey] = s
 	}
 	return out, rows.Err()
 }
@@ -882,7 +1001,7 @@ type MCPServer struct {
 	Env       json.RawMessage `json:"env"`
 	URL       string          `json:"url,omitempty"`
 	Enabled   bool            `json:"enabled"`
-	Insecure  bool            `json:"insecure"` // http: skip TLS cert verification (self-signed servers, issue #108)
+	Insecure  bool            `json:"insecure"`        // http: skip TLS cert verification (self-signed servers, issue #108)
 	Tools     []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
 }
 

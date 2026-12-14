@@ -1221,6 +1221,7 @@ export interface PromptVersion {
   version: number;
   ts: string;
   note: string;
+  updated_by?: string;
   template_text: string;
 }
 
@@ -1232,6 +1233,12 @@ export interface AgentDetail {
   visibility: { mcp: number[]; skill: string[] };
   // 可绑定的 LLM 配置候选(供「默认模型」下拉)；当前绑定见 agent.llm_profile_id
   llm_profiles?: { id: number; name: string; model: string; is_default: boolean }[];
+  mode?: PromptAgentMode;
+  category?: PromptAgentCategory;
+  has_default?: boolean;
+  default_prompt?: string;
+  code_tail?: string;
+  code_tail_notes?: string;
   wrapup_prompt?: string; // 已保存的收尾提示词(空=用内置默认)
   wrapup_default?: string; // 内置默认收尾提示词(占位/恢复默认)
   wrapup_max_turns?: number; // 已保存的收尾轮数(0=用内置默认)
@@ -1725,4 +1732,167 @@ export interface InterceptExecution {
   session: string;
   seq: number;
   items: Activity[];
+}
+
+// ---- Dual-Mode Prompt Management (F404) ----
+export type PromptAgentMode = "general" | "security" | "shared";
+export type PromptAgentCategory = "orchestration" | "assistant" | "automation" | "custom";
+
+export interface PromptAgentOverview {
+  key: string;
+  name: string;
+  description: string;
+  role: string;
+  builtin: boolean;
+  enabled: boolean;
+  mode: PromptAgentMode;
+  category: PromptAgentCategory;
+  current_version: number;
+  version_count: number;
+  has_default: boolean;
+  is_system_customized: boolean;
+  prompt_updated_at?: string;
+  wrapup_prompt: string;
+  wrapup_default: string;
+  wrapup_max_turns: number;
+  wrapup_max_turns_default: number;
+  is_wrapup_customized: boolean;
+  task_timeout_wrapup_supported: boolean;
+  task_timeout_wrapup_prompt: string;
+  task_timeout_wrapup_default: string;
+  task_timeout_wrapup_max_turns: number;
+  task_timeout_wrapup_max_turns_default: number;
+  is_task_timeout_wrapup_customized: boolean;
+}
+
+export interface PromptJudgeOverview extends JudgeConfig {
+  default_prompt: string;
+  is_customized: boolean;
+}
+
+export interface PromptsOverview {
+  mode: TaskMode | "all";
+  counts: {
+    general_agents: number;
+    security_agents: number;
+    shared_agents: number;
+    general_templates: number;
+    security_templates: number;
+  };
+  agents: PromptAgentOverview[];
+  judge: PromptJudgeOverview;
+}
+
+export interface PromptPreviewResult {
+  rendered: string;
+  code_tail?: string;
+  full_preview?: string;
+  referenced_vars?: string[];
+  error?: string;
+}
+
+export interface PromptRollbackResult {
+  version: number;
+  rolled_back_from: number;
+  template_text: string;
+}
+
+export interface PromptTemplate {
+  id: number;
+  slug?: string;
+  mode: TaskMode;
+  category: string;
+  name: string;
+  description: string;
+  content: string;
+  goal_hint: string;
+  tags: string[];
+  is_builtin: boolean;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PromptTemplateInput {
+  mode: TaskMode;
+  category?: string;
+  name: string;
+  description?: string;
+  content: string;
+  goal_hint?: string;
+  tags?: string[];
+  sort_order?: number;
+}
+
+export interface PromptPackAgent {
+  key: string;
+  mode?: PromptAgentMode;
+  system_prompt?: string;
+  is_system_customized?: boolean;
+  wrapup_prompt?: string;
+  wrapup_max_turns?: number;
+  task_timeout_wrapup_prompt?: string;
+  task_timeout_wrapup_max_turns?: number;
+}
+
+export interface PromptPackJudge {
+  prompt?: string;
+  is_customized?: boolean;
+}
+
+export interface PromptPackTemplate {
+  slug?: string;
+  mode: TaskMode;
+  category: string;
+  name: string;
+  description: string;
+  content: string;
+  goal_hint: string;
+  tags: string[];
+  sort_order: number;
+}
+
+export interface PromptPack {
+  schema_version: number;
+  exported_at: string;
+  mode: TaskMode | "all";
+  agents: PromptPackAgent[];
+  judge?: PromptPackJudge;
+  templates: PromptPackTemplate[];
+}
+
+export type PromptImportConflictStrategy = "skip" | "overwrite" | "rename";
+
+export interface PromptPackImportRequest {
+  dry_run: boolean;
+  conflict_strategy?: PromptImportConflictStrategy;
+  include_judge?: boolean;
+  pack: PromptPack;
+}
+
+export interface PromptPackImportItem {
+  kind: "agent" | "judge" | "template";
+  key: string;
+  mode?: string;
+  status: string;
+  message?: string;
+}
+
+export interface PromptPackImportSummary {
+  agents_applied: number;
+  agents_unchanged: number;
+  agents_skipped: number;
+  agents_failed: number;
+  templates_created: number;
+  templates_updated: number;
+  templates_skipped: number;
+  templates_failed: number;
+  judge_updated: boolean;
+}
+
+export interface PromptPackImportResult {
+  dry_run: boolean;
+  ok: boolean;
+  summary: PromptPackImportSummary;
+  items: PromptPackImportItem[];
 }

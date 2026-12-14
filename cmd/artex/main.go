@@ -239,6 +239,11 @@ func run() int {
 	defer mgr.Close()
 	defer shutdown(agent.AbortShutdown)
 
+	if initMode := config.Load().DefaultTaskMode; initMode != "" {
+		mgr.SetInitialDefaultTaskMode(initMode)
+		log.Printf("[config] 初始默认工作模式: %s（可在首次 /setup 或系统设置中随时切换）", initMode)
+	}
+
 	// Surviving this long means a freshly swapped-in build actually works, so drop
 	// the upgrade marker and stop counting attempts. Until it fires, every boot
 	// increments the count and a build that keeps dying gets rolled back.

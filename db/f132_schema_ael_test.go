@@ -84,7 +84,7 @@ func TestF132NoBareLockTakingStatementRemains(t *testing.T) {
 	}
 }
 
-// TestF132TriggerGuardsAreDefinitionAware 是 F132 最重要的不变量：23 条触发器 DDL
+// TestF132TriggerGuardsAreDefinitionAware 是 F132 最重要的不变量：24 条触发器 DDL
 // 必须由**定义感知**的守卫包住，且守卫里的三处文本（pg_trigger 的定位条件、内嵌的
 // 比较基准、真正执行的语句）必须指向**同一个触发器、同一张表**。
 //
@@ -93,8 +93,8 @@ func TestF132NoBareLockTakingStatementRemains(t *testing.T) {
 // AEL（实测 ael_waiting=yes）。这种错误只靠肉眼看 schema.sql 是发现不了的。
 func TestF132TriggerGuardsAreDefinitionAware(t *testing.T) {
 	guards := f132TriggerGuard.FindAllStringSubmatch(schemaSQL, -1)
-	if len(guards) != 23 {
-		t.Fatalf("触发器守卫数=%d，期望 23（schema.sql 里原有 22 对 + F403 task_deliverables 1 对 DROP/CREATE TRIGGER）", len(guards))
+	if len(guards) != 24 {
+		t.Fatalf("触发器守卫数=%d，期望 24（schema.sql 里原有 22 对 + F403 task_deliverables 1 对 + F404 prompt_templates 1 对 DROP/CREATE TRIGGER）", len(guards))
 	}
 	for _, g := range guards {
 		catTable, catTrg, payload, body := g[1], g[2], g[3], g[4]

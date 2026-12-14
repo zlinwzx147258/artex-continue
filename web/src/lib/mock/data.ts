@@ -26,6 +26,9 @@ import type {
   MCPServer,
   MCPTool,
   MissingSkill,
+  PromptAgentCategory,
+  PromptAgentMode,
+  PromptTemplate,
   PromptVar,
   PromptVersion,
   SessionTokenUsage,
@@ -3062,17 +3065,74 @@ export const llmConfig = {
 // ── Agents ───────────────────────────────────────────────────────────────────
 export const agents: Agent[] = [
   {
-    id: "1001",
-    key: "retester",
-    name: "漏洞复测",
-    role: "assistant",
-    builtin: false,
+    id: "101",
+    key: "general_goals",
+    name: "目标拆解（通用）",
+    role: "goals",
+    builtin: true,
     enabled: true,
-    description: "从漏洞详情手动启动，保存独立复测结论",
-    max_turns: 0,
+    description: "将通用自主任务拆解为可独立验证的阶段目标与验收标准",
+    max_turns: 8,
     mcp_count: 0,
-    skill_count: 0,
-    tool_count: 2,
+    skill_count: 1,
+    tool_count: 3,
+  },
+  {
+    id: "102",
+    key: "general_planner",
+    name: "规划（通用）",
+    role: "planner",
+    builtin: true,
+    enabled: true,
+    description: "审视工作图谱与交付物进展，持续编排下一步执行意图",
+    max_turns: 0,
+    mcp_count: 1,
+    skill_count: 2,
+    tool_count: 8,
+  },
+  {
+    id: "103",
+    key: "general_mainagent",
+    name: "主 Agent（通用）",
+    role: "mainagent",
+    builtin: true,
+    enabled: true,
+    description: "通用任务的人在环路对话中枢，负责接收指令并下发高优意图",
+    max_turns: 0,
+    web_search: true,
+    mcp_count: 2,
+    skill_count: 3,
+    tool_count: 10,
+  },
+  {
+    id: "104",
+    key: "general_worker",
+    name: "执行（通用）",
+    role: "worker",
+    builtin: true,
+    enabled: true,
+    description: "认领通用意图，在工作区完成研发、调研、分析并沉淀交付物",
+    max_turns: 40,
+    run_seconds: 1800,
+    web_search: true,
+    interactive_shell: true,
+    mcp_count: 2,
+    skill_count: 3,
+    tool_count: 12,
+  },
+  {
+    id: "105",
+    key: "general_assistant",
+    name: "通用助手",
+    role: "assistant",
+    builtin: true,
+    enabled: true,
+    description: "面向研发、调研、数据处理与日常协作的独立对话助手",
+    max_turns: 0,
+    web_search: true,
+    mcp_count: 1,
+    skill_count: 2,
+    tool_count: 8,
   },
   {
     id: "1",
@@ -3081,7 +3141,7 @@ export const agents: Agent[] = [
     role: "goals",
     builtin: true,
     enabled: true,
-    description: "把任务目标拆成可探索的子目标",
+    description: "把安全评估目标拆成可验证的阶段子目标",
     max_turns: 8,
     mcp_count: 0,
     skill_count: 1,
@@ -3094,7 +3154,7 @@ export const agents: Agent[] = [
     role: "planner",
     builtin: true,
     enabled: true,
-    description: "读探索路线、判断目标达成、生成意图",
+    description: "读探索路线、判断目标达成、生成评估意图",
     max_turns: 0,
     mcp_count: 1,
     skill_count: 2,
@@ -3121,7 +3181,7 @@ export const agents: Agent[] = [
     role: "worker",
     builtin: true,
     enabled: true,
-    description: "claim 意图 → 跑 Kali 工具 → 图写回",
+    description: "认领意图 → 执行授权安全工具 → 图谱写回证据",
     max_turns: 40,
     run_seconds: 1800,
     web_search: false,
@@ -3131,13 +3191,67 @@ export const agents: Agent[] = [
     tool_count: 14,
   },
   {
+    id: "6",
+    key: "auto",
+    name: "Auto",
+    role: "assistant",
+    builtin: true,
+    enabled: true,
+    description: "通用安全对话与任务编排入口助手",
+    max_turns: 0,
+    web_search: true,
+    mcp_count: 1,
+    skill_count: 2,
+    tool_count: 8,
+  },
+  {
+    id: "7",
+    key: "pentest",
+    name: "安全评估助手",
+    role: "assistant",
+    builtin: true,
+    enabled: true,
+    description: "面向授权 Web / API 评估与取证分析的交互式对话助手",
+    max_turns: 0,
+    web_search: true,
+    mcp_count: 2,
+    skill_count: 3,
+    tool_count: 10,
+  },
+  {
+    id: "8",
+    key: "reporter",
+    name: "报告生成",
+    role: "automation",
+    builtin: true,
+    enabled: true,
+    description: "汇总已确认发现与流量证据，生成结构化评估与修复报告",
+    max_turns: 16,
+    mcp_count: 0,
+    skill_count: 1,
+    tool_count: 4,
+  },
+  {
+    id: "1001",
+    key: "retester",
+    name: "漏洞复测",
+    role: "assistant",
+    builtin: false,
+    enabled: true,
+    description: "从发现详情手动启动，验证修复状态并保存独立复测结论",
+    max_turns: 0,
+    mcp_count: 0,
+    skill_count: 0,
+    tool_count: 2,
+  },
+  {
     id: "5",
     key: "recon-bot",
     name: "侦察机器人（自定义）",
     role: "custom",
     builtin: false,
     enabled: true,
-    description: "定时对新资产做被动侦察",
+    description: "定时对授权范围内新资产做被动梳理与基线核对",
     max_turns: 12,
     mcp_count: 1,
     skill_count: 1,
@@ -3145,32 +3259,447 @@ export const agents: Agent[] = [
   },
 ];
 
-const promptVars: PromptVar[] = [
-  { name: "Goal", description: "当前任务目标", example: "拿到 acme.com 后台管理权限", source: "runtime" },
+const promptVarsSecurity: PromptVar[] = [
+  { name: "Goal", description: "当前任务目标", example: "完成 acme.com 授权后台与 API 鉴权基线核查", source: "runtime" },
   { name: "AssetSummary", description: "资产图概览", example: "6 子域 / 3 IP / 4 应用 / 4 端点", source: "distilled" },
-  { name: "RouteHint", description: "探索路线提示", example: "优先后台与 API 越权面", source: "exploration" },
+  { name: "RouteHint", description: "探索路线提示", example: "优先核查鉴权中间件与对象级权限控制", source: "exploration" },
+  { name: "Now", description: "当前服务端时间（全局内置）", example: "2026-12-14 21:00:00 UTC", source: "runtime" },
+  { name: "DataDir", description: "服务端数据根目录（全局内置）", example: "/var/lib/artex", source: "runtime" },
 ];
 
-const promptVersions: PromptVersion[] = [
-  { version: 3, ts: T("2026-07-25T10:00:00Z"), note: "加强越权探测引导", template_text: "你是 ARTEX 的规划者……" },
-  { version: 2, ts: T("2026-07-20T10:00:00Z"), note: "初版微调", template_text: "你是 ARTEX 的规划者(v2)……" },
+const promptVarsGeneral: PromptVar[] = [
+  { name: "Goal", description: "当前任务验收目标", example: "输出完整架构方案、可运行代码与单测报告", source: "runtime" },
+  { name: "WorkSummary", description: "当前工作图与已产交付物摘要", example: "已拆解 4 个里程碑，完成 2 份文档与 1 组测试", source: "distilled" },
+  { name: "Constraints", description: "任务约束条件（allow/deny）", example: "保持零破坏性变更，所有产物落盘工作区", source: "exploration" },
+  { name: "Now", description: "当前服务端时间（全局内置）", example: "2026-12-14 21:00:00 UTC", source: "runtime" },
+  { name: "DataDir", description: "服务端数据根目录（全局内置）", example: "/var/lib/artex", source: "runtime" },
+];
+
+export function mockAgentMode(key: string): PromptAgentMode {
+  if (key.startsWith("general_")) return "general";
+  if (["goals", "planner", "mainagent", "worker", "auto", "pentest", "reporter", "retester"].includes(key)) {
+    return "security";
+  }
+  return "shared";
+}
+
+export function mockAgentCategory(key: string, builtin: boolean): PromptAgentCategory {
+  if (
+    [
+      "goals",
+      "planner",
+      "mainagent",
+      "worker",
+      "general_goals",
+      "general_planner",
+      "general_mainagent",
+      "general_worker",
+    ].includes(key)
+  ) {
+    return "orchestration";
+  }
+  if (["auto", "pentest", "general_assistant"].includes(key)) return "assistant";
+  if (["reporter", "retester"].includes(key)) return "automation";
+  return builtin ? "assistant" : "custom";
+}
+
+export function mockCodeTail(key: string): { tail: string; notes: string } {
+  if (key === "general_goals") {
+    return {
+      tail: "",
+      notes: "该角色无固定代码追加段，正文模板即完整系统提示词。",
+    };
+  }
+  if (key === "goals") {
+    return {
+      tail: "## 范围约束（代码注入）\n仅围绕已登记授权资产与范围条目拆分目标，超出边界的资产必须忽略。",
+      notes: "开启资产覆盖度且存在资产库时，运行时自动追加授权范围约束段。",
+    };
+  }
+  if (key === "general_worker" || key === "worker") {
+    const isGen = key === "general_worker";
+    return {
+      tail: isGen
+        ? "## 工作区落盘与附件规约（代码注入）\n- 专属工作目录：<DataDir>/tasks/<taskID>/i<intentID>\n- 所有产出物写入工作区并通过 record_deliverable 登记。\n- 图片/文件附件统一通过 Read 工具按相对路径读取。"
+        : "## 流量工具与落盘规约（代码注入）\n- 专属工作目录：<DataDir>/tasks/<taskID>/i<intentID>\n- 开启流量捕获时自动开放 traffic_search / traffic_get 证据检索。\n- 图片/文件附件统一通过 Read 工具按相对路径读取。",
+      notes: isGen
+        ? "运行时在正文后固定追加：专属工作目录落盘规约、图片与附件感知规约；不可通过正文编辑移除。"
+        : "运行时在正文后固定追加：流量工具段（开启流量捕获时）、专属工作目录落盘规约、图片与附件感知规约；不可通过正文编辑移除。",
+    };
+  }
+  if (key === "general_planner" || key === "planner") {
+    return {
+      tail: "## 工作区与任务附件规约（代码注入）\n- 任务工作目录：<DataDir>/tasks/<taskID>\n- 任务附件路径已写入描述区，可指导执行者按需读取。",
+      notes: "运行时在正文后固定追加：任务工作目录规约与附件读取提示；不可通过正文编辑移除。",
+    };
+  }
+  if (key === "general_mainagent" || key === "mainagent") {
+    return {
+      tail: "## 对话附件与工作目录规约（代码注入）\n- 任务工作目录：<DataDir>/tasks/<taskID>\n- 用户上传的图片与文件已保存至 uploads/ 目录，可直接查阅。",
+      notes: "运行时在正文后固定追加：任务目录与对话附件感知规约；不可通过正文编辑移除。",
+    };
+  }
+  return {
+    tail: "## 会话目录与附件规约（代码注入）\n- 会话工作目录：<DataDir>/sessions/conv-<id>\n- 用户上传的文件位于 uploads/ 下，可通过 Read 工具查看。",
+    notes: "运行时在正文后固定追加：会话工作目录与附件读取规约；不可通过正文编辑移除。",
+  };
+}
+
+export function mockDefaultPromptForAgent(key: string): string | undefined {
+  const a = agents.find((x) => x.key === key);
+  if (!a) return undefined;
+  if (!a.builtin && key !== "retester") return undefined;
+  const mode = mockAgentMode(key);
+  if (mode === "general") {
+    return [
+      `你是 ARTEX 通用自主工作系统的「${a.name}」。`,
+      `当前时间：{{.Now}}`,
+      `核心目标：{{.Goal}}`,
+      `工作进展：{{.WorkSummary}}`,
+      `执行约束：{{.Constraints}}`,
+      `请遵循事实驱动原则，分阶段推进任务，并将可验证产物落盘记录。`,
+    ].join("\n");
+  }
+  return [
+    `你是 ARTEX 授权安全评估系统的「${a.name}」。`,
+    `当前时间：{{.Now}}`,
+    `评估目标：{{.Goal}}`,
+    `资产概览：{{.AssetSummary}}`,
+    `探索路线：{{.RouteHint}}`,
+    `请严格在授权边界内开展核查，并通过工具将可复现证据写回探索图谱。`,
+  ].join("\n");
+}
+
+export const DEFAULT_MOCK_JUDGE_PROMPT = [
+  "你是 ARTEX 的工具执行安全裁判（LLM Judge）。",
+  "你的职责是在未命中静态拦截规则时，依据任务目标、操作约束与工具参数评估风险。",
+  "请仅输出严格 JSON：{\"action\":\"allow|ask|deny\",\"reason\":\"简明中文理由\"}。",
+  "- 只读查询、工作区内安全编辑与正常诊断默认 allow；",
+  "- 涉及高危破坏、外部敏感外传或超出授权范围的操作返回 ask 或 deny。",
+].join("\n");
+
+export const mockPromptTemplatesSeed: PromptTemplate[] = [
+  {
+    id: 1,
+    slug: "gen-e2e-engineering",
+    mode: "general",
+    category: "engineering",
+    name: "端到端软件研发与测试交付",
+    description: "覆盖需求拆解、架构设计、代码实现、自动化测试与验收文档交付的完整工程工作流。",
+    content: [
+      "## 研发任务背景",
+      "- 目标项目/仓库：[待填写：仓库路径或模块范围]",
+      "- 核心需求与功能点：[待填写：需要实现的特性列表]",
+      "",
+      "## 交付要求",
+      "1. 先盘点现有代码架构与接口契约，输出简洁实现方案。",
+      "2. 按模块增量编码，保持类型安全与既有风格一致。",
+      "3. 补齐核心单元测试与边界用例，运行全量构建与静态检查。",
+      "4. 产出变更总结与验证报告并登记交付物。",
+    ].join("\n"),
+    goal_hint: "完成需求实现并通过编译、Lint 与单元测试，输出可复现验收说明。",
+    tags: ["研发", "架构", "单测"],
+    is_builtin: true,
+    sort_order: 10,
+    created_at: T("2026-08-01T08:00:00Z"),
+    updated_at: T("2026-08-01T08:00:00Z"),
+  },
+  {
+    id: 2,
+    slug: "gen-deep-research",
+    mode: "general",
+    category: "research",
+    name: "深度技术与竞品调研报告",
+    description: "针对关键技术方向或竞品方案开展多源检索、结构化对比与落地选型建议。",
+    content: [
+      "## 调研主题",
+      "- 研究课题：[待填写：技术领域或候选产品清单]",
+      "- 业务约束：[待填写：吞吐、成本、部署形态与合规要求]",
+      "",
+      "## 分析维度",
+      "1. 核心架构原理与能力边界对比矩阵。",
+      "2. 性能基准、社区活跃度、维护风险与迁移成本评估。",
+      "3. 结合业务约束给出分层推荐方案与 PoC 验证路径。",
+      "4. 所有关键论断标注来源与验证时间。",
+    ].join("\n"),
+    goal_hint: "输出带对比矩阵、证据来源和可执行选型结论的深度调研报告。",
+    tags: ["调研", "选型", "对比矩阵"],
+    is_builtin: true,
+    sort_order: 20,
+    created_at: T("2026-08-01T08:00:00Z"),
+    updated_at: T("2026-08-01T08:00:00Z"),
+  },
+  {
+    id: 3,
+    slug: "gen-reproducible-data",
+    mode: "general",
+    category: "data",
+    name: "可复现数据分析与建模",
+    description: "构建清洗、统计检验、可视化图表与可复现脚本一体的数据分析交付物。",
+    content: [
+      "## 数据与分析目标",
+      "- 数据源位置：[待填写：CSV/Parquet/数据库表路径]",
+      "- 业务问题：[待填写：需要验证的假设或指标异常]",
+      "",
+      "## 执行规范",
+      "1. 核查字段缺失率、异常值与口径一致性，沉淀清洗脚本。",
+      "2. 执行分层统计与归因建模，输出关键指标置信区间。",
+      "3. 生成清晰图表并沉淀一键重跑脚本与 Markdown 分析报告。",
+    ].join("\n"),
+    goal_hint: "交付可一键复现的数据处理脚本、关键指标结论与可视化分析报告。",
+    tags: ["数据", "统计", "可视化"],
+    is_builtin: true,
+    sort_order: 30,
+    created_at: T("2026-08-01T08:00:00Z"),
+    updated_at: T("2026-08-01T08:00:00Z"),
+  },
+  {
+    id: 4,
+    slug: "gen-continuous-monitor",
+    mode: "general",
+    category: "monitoring",
+    name: "24h 持续巡检与变更跟踪",
+    description: "适合长周期自主运行的健康巡检、日志异常聚合与关键指标漂移追踪任务。",
+    content: [
+      "## 巡检对象",
+      "- 目标服务/指标：[待填写：监控端点、日志目录或构建流水线]",
+      "- 告警阈值：[待填写：延迟、错误率或资源水位红线]",
+      "",
+      "## 巡检动作",
+      "1. 按周期采集健康状态与关键指标快照，记录基线偏差。",
+      "2. 对连续异常进行自动聚类与初步根因定位。",
+      "3. 形成阶段性巡检简报与处置建议清单。",
+    ].join("\n"),
+    goal_hint: "稳定记录各轮次巡检结果，及时识别异常漂移并输出处置简报。",
+    tags: ["巡检", "监控", "长周期"],
+    is_builtin: true,
+    sort_order: 40,
+    created_at: T("2026-08-01T08:00:00Z"),
+    updated_at: T("2026-08-01T08:00:00Z"),
+  },
+  {
+    id: 5,
+    slug: "gen-root-cause-debug",
+    mode: "general",
+    category: "debugging",
+    name: "复杂 Bug 根因排障与回归防护",
+    description: "通过最小复现、日志与堆栈溯源定位真实根因，并补齐防回归测试。",
+    content: [
+      "## 故障现象",
+      "- 问题表现与复现条件：[待填写：错误日志、接口响应或触发步骤]",
+      "- 影响范围：[待填写：受影响模块或版本]",
+      "",
+      "## 排障步骤",
+      "1. 构造最小可复现用例并锁定首次异常边界。",
+      "2. 追踪状态流转与并发/边界条件，确认根本原因而非表象。",
+      "3. 实施最小精确修复并添加回归单测，验证无副作用。",
+    ].join("\n"),
+    goal_hint: "定位并修复根本原因，附带可稳定复现与验证修复的回归测试用例。",
+    tags: ["排障", "根因", "回归测试"],
+    is_builtin: true,
+    sort_order: 50,
+    created_at: T("2026-08-01T08:00:00Z"),
+    updated_at: T("2026-08-01T08:00:00Z"),
+  },
+  {
+    id: 6,
+    slug: "gen-tech-documentation",
+    mode: "general",
+    category: "documentation",
+    name: "高质量技术方案与接口文档",
+    description: "基于真实代码与配置梳理系统架构、数据流转、API 契约与运维手册。",
+    content: [
+      "## 文档范围",
+      "- 目标系统/服务：[待填写：模块列表或接口前缀]",
+      "- 目标读者：[待填写：后端/前端研发、运维或集成方]",
+      "",
+      "## 撰写要求",
+      "1. 直接核对源码与 Schema，确保字段名、状态码与默认值零漂移。",
+      "2. 补充核心架构图、时序图、错误码表与典型调用示例。",
+      "3. 给出升级兼容性说明与常见问题排查指引。",
+    ].join("\n"),
+    goal_hint: "交付与代码实现完全一致的结构化架构与接口参考文档。",
+    tags: ["文档", "架构", "API"],
+    is_builtin: true,
+    sort_order: 60,
+    created_at: T("2026-08-01T08:00:00Z"),
+    updated_at: T("2026-08-01T08:00:00Z"),
+  },
+  {
+    id: 7,
+    slug: "sec-web-app-assessment",
+    mode: "security",
+    category: "web",
+    name: "授权 Web 应用安全评估",
+    description: "在明确书面授权范围内开展 Web 应用安全基线核查、风险验证与修复建议沉淀。",
+    content: [
+      "## 授权评估范围",
+      "- 授权目标域名/站点：[待填写：已授权域名与环境标识]",
+      "- 排除范围与测试窗口：[待填写：禁止触碰路径与压测限制]",
+      "",
+      "## 评估重点",
+      "1. 核查认证会话管理、权限隔离与敏感配置暴露风险。",
+      "2. 验证输入校验、输出编码与服务端请求安全防护机制。",
+      "3. 为每项已确认风险保留最小非破坏性验证证据与修复方案。",
+    ].join("\n"),
+    goal_hint: "在授权边界内完成 Web 安全基线核查，输出可验证证据与优先级修复建议。",
+    tags: ["授权评估", "Web", "合规"],
+    is_builtin: true,
+    sort_order: 10,
+    created_at: T("2026-08-01T08:00:00Z"),
+    updated_at: T("2026-08-01T08:00:00Z"),
+  },
+  {
+    id: 8,
+    slug: "sec-api-authz-audit",
+    mode: "security",
+    category: "api",
+    name: "API 权限与业务逻辑审计",
+    description: "聚焦 REST/GraphQL 接口的对象级权限、功能级鉴权、速率限制与业务状态机校验。",
+    content: [
+      "## 审计对象",
+      "- API 文档/网关入口：[待填写：OpenAPI 地址或测试环境基准 URL]",
+      "- 测试角色矩阵：[待填写：匿名/普通用户/管理员测试账号范围]",
+      "",
+      "## 核查清单",
+      "1. 逐项核验 BOLA/IDOR 对象级授权与跨租户数据隔离。",
+      "2. 检查敏感接口的幂等性、状态流转校验与字段过度暴露。",
+      "3. 汇总接口权限矩阵缺陷并给出中间件级加固建议。",
+    ].join("\n"),
+    goal_hint: "识别并验证 API 鉴权与业务流转缺陷，形成可落地的权限加固清单。",
+    tags: ["API", "鉴权", "业务逻辑"],
+    is_builtin: true,
+    sort_order: 20,
+    created_at: T("2026-08-01T08:00:00Z"),
+    updated_at: T("2026-08-01T08:00:00Z"),
+  },
+  {
+    id: 9,
+    slug: "sec-source-code-audit",
+    mode: "security",
+    category: "code_audit",
+    name: "源码白盒安全审计",
+    description: "结合源码静态分析与数据流追踪，排查注入、反序列化、鉴权绕过与凭据泄露隐患。",
+    content: [
+      "## 白盒审计范围",
+      "- 代码仓库与分支：[待填写：代码路径、语言栈与关键模块]",
+      "- 重点关注面：[待填写：鉴权中间件、文件上传、数据库查询、外部调用]",
+      "",
+      "## 审计要求",
+      "1. 从路由入口追踪不可信输入到敏感汇聚点的完整调用链。",
+      "2. 核对第三方依赖版本、默认密钥与配置安全基线。",
+      "3. 按文件与行号输出问题定位、风险评级与安全编码修复示例。",
+    ].join("\n"),
+    goal_hint: "输出精确到文件行号的白盒安全审计清单及可直接落地的代码修复建议。",
+    tags: ["白盒审计", "代码安全", "修复建议"],
+    is_builtin: true,
+    sort_order: 30,
+    created_at: T("2026-08-01T08:00:00Z"),
+    updated_at: T("2026-08-01T08:00:00Z"),
+  },
+  {
+    id: 10,
+    slug: "sec-exposure-inventory",
+    mode: "security",
+    category: "asset_recon",
+    name: "授权暴露面与资产梳理",
+    description: "梳理授权资产范围内的域名、开放端口、Web 指纹与变更基线，识别影子资产风险。",
+    content: [
+      "## 授权资产边界",
+      "- 根域名/网段范围：[待填写：已登记企业资产范围]",
+      "- 排除清单：[待填写：第三方托管或禁止扫描节点]",
+      "",
+      "## 梳理目标",
+      "1. 汇总存活子域、服务指纹、TLS 证书与管理入口暴露情况。",
+      "2. 对比既有资产台账，标记新增与未纳管的异常暴露服务。",
+      "3. 输出资产收敛与最小暴露面加固建议。",
+    ].join("\n"),
+    goal_hint: "建立准确的授权暴露面台账，识别高风险暴露入口并提出收敛建议。",
+    tags: ["资产梳理", "暴露面", "基线"],
+    is_builtin: true,
+    sort_order: 40,
+    created_at: T("2026-08-01T08:00:00Z"),
+    updated_at: T("2026-08-01T08:00:00Z"),
+  },
+  {
+    id: 11,
+    slug: "sec-remediation-retest",
+    mode: "security",
+    category: "retest",
+    name: "安全修复复测与闭环验证",
+    description: "对已完成研发修复的历史风险项开展对照回归验证，确保修复彻底且无绕过变体。",
+    content: [
+      "## 复测输入",
+      "- 待复测风险清单：[待填写：历史 Finding ID 与对应修复版本]",
+      "- 验证环境：[待填写：预发/回归环境地址与测试凭据]",
+      "",
+      "## 验证要求",
+      "1. 逐条对照原问题复现路径与常见等价绕过场景开展验证。",
+      "2. 记录修复前后的请求/响应对照证据与明确复测结论（已修复/仍复现/待确认）。",
+      "3. 对未彻底闭合的问题补充精确补丁建议。",
+    ].join("\n"),
+    goal_hint: "完成全部待复测项的闭环验证，沉淀清晰结论与对照证据。",
+    tags: ["复测", "闭环验证", "回归"],
+    is_builtin: true,
+    sort_order: 50,
+    created_at: T("2026-08-01T08:00:00Z"),
+    updated_at: T("2026-08-01T08:00:00Z"),
+  },
 ];
 
 export function agentDetail(key: string): AgentDetail {
-  const a = agents.find((x) => x.key === key) ?? agents[1];
+  const a = agents.find((x) => x.key === key) ?? agents[0];
+  const mode = mockAgentMode(a.key);
+  const category = mockAgentCategory(a.key, a.builtin);
+  const defPrompt = mockDefaultPromptForAgent(a.key);
+  const tail = mockCodeTail(a.key);
+  const prompt = defPrompt ?? `你是自定义 Agent「${a.name}」。\n目标：{{.Goal}}\n请按约定完成处理并反馈结果。`;
+  const vars = mode === "general" ? promptVarsGeneral : promptVarsSecurity;
+  const versions: PromptVersion[] = [
+    {
+      version: 2,
+      ts: T("2026-08-18T10:00:00Z"),
+      note: "细化结构化输出与边界约束",
+      updated_by: "ui",
+      template_text: prompt,
+    },
+    {
+      version: 1,
+      ts: T("2026-08-01T08:00:00Z"),
+      note: "初始内置版本",
+      updated_by: "seed",
+      template_text: `${prompt}\n（v1 初始基线）`,
+    },
+  ];
+  const ttSupported = ["worker", "planner", "general_worker", "general_planner"].includes(a.key);
   return {
     agent: a,
-    prompt: `你是 ARTEX 的「${a.name}」。\n目标：{{.Goal}}\n资产概览：{{.AssetSummary}}\n路线提示：{{.RouteHint}}\n请基于以上信息推进探索，并通过工具把结果写回图。`,
-    variables: promptVars,
-    versions: promptVersions,
+    prompt,
+    variables: vars,
+    versions,
     visibility: { mcp: [1, 2], skill: ["api-recon", "playwright-cli"] },
+    mode,
+    category,
+    has_default: Boolean(defPrompt),
+    default_prompt: defPrompt ?? "",
+    code_tail: tail.tail,
+    code_tail_notes: tail.notes,
     wrapup_prompt: "",
-    wrapup_default: "时间/步数将尽，请总结已确认发现并标记意图终态。",
+    wrapup_default:
+      mode === "general"
+        ? "当前执行轮次/时间预算即将耗尽，请立即整理已完成进展与产物路径，调用 record_deliverable 落盘并给出清晰阶段总结。"
+        : "当前轮次/时间预算将尽，请立即将已验证证据与发现写回探索图谱并标记意图终态。",
     wrapup_max_turns: 0,
-    wrapup_max_turns_default: 3,
-    task_timeout_wrapup_supported: a.key === "worker" || a.key === "planner",
-    task_timeout_wrapup_default: "任务超时，请立即收尾并落库当前结论。",
-    task_timeout_wrapup_max_turns_default: 2,
+    wrapup_max_turns_default: 5,
+    task_timeout_wrapup_supported: ttSupported,
+    task_timeout_wrapup_prompt: "",
+    task_timeout_wrapup_default: ttSupported
+      ? mode === "general"
+        ? "整个任务已达总时长上限，请停止新建探索分支，汇总全部阶段成果并输出最终交付结论。"
+        : "整个任务已达总时长上限，请立即收尾，汇总已确认发现并完成最终目标判定。"
+      : "",
+    task_timeout_wrapup_max_turns: 0,
+    task_timeout_wrapup_max_turns_default: ttSupported ? 3 : 0,
   };
 }
 

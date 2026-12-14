@@ -24,6 +24,13 @@ import type {
   FindingTraffic,
   FindingTrafficBinding,
   IntentAsset,
+  JudgeConfig,
+  PromptAgentOverview,
+  PromptImportConflictStrategy,
+  PromptPack,
+  PromptPackImportItem,
+  PromptPackImportResult,
+  PromptTemplate,
   ScopeRow,
   Settings,
   Task,
@@ -76,6 +83,160 @@ const mockDeliverables: Deliverable[] = [
     updated_at: new Date(Date.now() - 1800 * 1000).toISOString(),
   },
 ];
+
+// ── F404 双模式提示词管理（内存态 mock）────────────────────────────────────────
+const mockAgentDetails = new Map(D.agents.map((a) => [a.key, structuredClone(D.agentDetail(a.key))]));
+let mockPromptTemplates: PromptTemplate[] = structuredClone(D.mockPromptTemplatesSeed);
+let mockPromptTemplateSeq = 100;
+let mockJudgeConfig: JudgeConfig = {
+  enabled: false,
+  profile_id: 0,
+  prompt: D.DEFAULT_MOCK_JUDGE_PROMPT,
+  timeout_seconds: 30,
+  fail_action: "ask",
+  ask_timeout_seconds: 300,
+  ask_timeout_action: "deny",
+};
+
+function getMockAgentDetail(key: string) {
+  const existing = mockAgentDetails.get(key);
+  if (existing) return existing;
+  const fresh = structuredClone(D.agentDetail(key));
+  mockAgentDetails.set(key, fresh);
+  return fresh;
+}
+
+function validateMockGoTemplate(tmpl: string, allowedVars: Set<string>): { error?: string; vars: string[] } {
+  let depth = 0;
+  for (let i = 0; i < tmpl.length - 1; i++) {
+    if (tmpl[i] === "{" && tmpl[i + 1] === "{") {
+      depth += 1;
+      i += 1;
+    } else if (tmpl[i] === "}" && tmpl[i + 1] === "}") {
+      depth -= 1;
+      if (depth < 0) return { error: "模板语法错误：存在未匹配的 }}", vars: [] };
+      i += 1;
+    }
+  }
+  if (depth !== 0) return { error: "模板语法错误：存在未闭合的 {{", vars: [] };
+  const referenced = new Set<string>();
+  const re = /\{\{\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
+  for (const match of tmpl.matchAll(re)) {
+    const varName = match[1];
+    referenced.add(varName);
+    if (allowedVars.size > 0 && !allowedVars.has(varName)) {
+      return { error: `未知模板变量：{{.${varName}}}`, vars: [] };
+    }
+  }
+  return { vars: [...referenced] };
+}
+
+function buildMockPromptOverview(modeFilter: string) {
+  const allDetails = D.agents.map((a) => getMockAgentDetail(a.key));
+  let generalAgents = 0;
+  let securityAgents = 0;
+  let sharedAgents = 0;
+  for (const d of allDetails) {
+    const m = d.mode ?? D.mockAgentMode(d.agent.key);
+    if (m === "general") generalAgents += 1;
+    else if (m === "security") securityAgents += 1;
+    else sharedAgents += 1;
+  }
+  const generalTemplates = mockPromptTemplates.filter((t) => t.mode === "general").length;
+  const securityTemplates = mockPromptTemplates.filter((t) => t.mode === "security").length;
+
+  const agents: PromptAgentOverview[] = allDetails
+    .filter((d) => {
+      if (modeFilter === "all" || modeFilter === "") return true;
+      const m = d.mode ?? D.mockAgentMode(d.agent.key);
+      return m === modeFilter || m === "shared";
+    })
+    .map((d) => {
+      const m = d.mode ?? D.mockAgentMode(d.agent.key);
+      const cat = d.category ?? D.mockAgentCategory(d.agent.key, d.agent.builtin);
+      const latestVer = d.versions[0];
+      const defPrompt = d.default_prompt ?? "";
+      const hasDefault = Boolean(d.has_default);
+      return {
+        key: d.agent.key,
+        name: d.agent.name,
+        description: d.agent.description ?? "",
+        role: d.agent.role,
+        builtin: d.agent.builtin,
+        enabled: d.agent.enabled,
+        mode: m,
+        category: cat,
+        current_version: latestVer?.version ?? 1,
+        version_count: d.versions.length,
+        has_default: hasDefault,
+        is_system_customized: hasDefault && d.prompt.trim() !== "" && d.prompt.trim() !== defPrompt.trim(),
+        prompt_updated_at: latestVer?.ts,
+        wrapup_prompt: d.wrapup_prompt ?? "",
+        wrapup_default: d.wrapup_default ?? "",
+        wrapup_max_turns: d.wrapup_max_turns ?? 0,
+        wrapup_max_turns_default: d.wrapup_max_turns_default ?? 5,
+        is_wrapup_customized: (d.wrapup_prompt ?? "").trim() !== "" || (d.wrapup_max_turns ?? 0) > 0,
+        task_timeout_wrapup_supported: Boolean(d.task_timeout_wrapup_supported),
+        task_timeout_wrapup_prompt: d.task_timeout_wrapup_prompt ?? "",
+        task_timeout_wrapup_default: d.task_timeout_wrapup_default ?? "",
+        task_timeout_wrapup_max_turns: d.task_timeout_wrapup_max_turns ?? 0,
+        task_timeout_wrapup_max_turns_default: d.task_timeout_wrapup_max_turns_default ?? 0,
+        is_task_timeout_wrapup_customized:
+          (d.task_timeout_wrapup_prompt ?? "").trim() !== "" || (d.task_timeout_wrapup_max_turns ?? 0) > 0,
+      };
+    });
+
+  return {
+    mode: (modeFilter || "all") as TaskMode | "all",
+    counts: {
+      general_agents: generalAgents,
+      security_agents: securityAgents,
+      shared_agents: sharedAgents,
+      general_templates: generalTemplates,
+      security_templates: securityTemplates,
+    },
+    agents,
+    judge: {
+      ...structuredClone(mockJudgeConfig),
+      default_prompt: D.DEFAULT_MOCK_JUDGE_PROMPT,
+      is_customized: mockJudgeConfig.prompt.trim() !== D.DEFAULT_MOCK_JUDGE_PROMPT.trim(),
+    },
+  };
+}
+
+function normalizeMockTemplateName(raw: string): string {
+  return raw.trim().replace(/\s+/g, " ");
+}
+
+function normalizeMockTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const s = String(item ?? "").trim();
+    if (!s) continue;
+    const key = s.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(s.slice(0, 32));
+    if (out.length >= 16) break;
+  }
+  return out;
+}
+
+function isMockTemplateModifiedFromSeed(tpl: PromptTemplate): boolean {
+  if (!tpl.is_builtin || !tpl.slug) return true;
+  const seed = D.mockPromptTemplatesSeed.find((s) => s.slug === tpl.slug);
+  if (!seed) return true;
+  return (
+    tpl.name !== seed.name ||
+    tpl.category !== seed.category ||
+    tpl.description !== seed.description ||
+    tpl.content !== seed.content ||
+    tpl.goal_hint !== seed.goal_hint ||
+    JSON.stringify(tpl.tags) !== JSON.stringify(seed.tags)
+  );
+}
 
 // ── 关联流量证据(finding traffic) ─────────────────────────────────────────────
 // 后端把请求/响应快照独立存到 evidence 表,前端详情页用 FindingTrafficPanel 展示。
@@ -1083,8 +1244,15 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
 
   // ── auth：让 demo 直接进主界面 ──
-  if (path === "/auth/status") return { initialized: true };
-  if (path === "/auth/login" || path === "/auth/init") return { token: "mock-demo" };
+  if (path === "/auth/status")
+    return { initialized: true, default_task_mode: mockSettings.default_task_mode ?? "security" };
+  if (path === "/auth/login") return { token: "mock-demo" };
+  if (path === "/auth/init") {
+    if (b.default_task_mode === "general" || b.default_task_mode === "security") {
+      mockSettings = { ...mockSettings, default_task_mode: b.default_task_mode };
+    }
+    return { token: "mock-demo", default_task_mode: mockSettings.default_task_mode ?? "security" };
+  }
   if (path === "/auth/change-password") return { ok: true };
 
   // ── task cold archives ──
@@ -2315,13 +2483,495 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       builtin: false,
       enabled: true,
     };
-  if (seg[0] === "agents" && seg.length === 2 && m === "GET") return D.agentDetail(seg[1]);
+  if (seg[0] === "agents" && seg.length === 2 && m === "GET") return structuredClone(getMockAgentDetail(decodeURIComponent(seg[1])));
   if (seg[0] === "agents" && seg[2] === "triggers" && m === "GET") return { triggers: [] };
-  if (seg[0] === "agents" && seg[2] === "prompts") return { versions: D.agentDetail(seg[1]).versions };
-  if (seg[0] === "agents" && seg[2] === "variables") return { variables: D.agentDetail(seg[1]).variables };
-  if (seg[0] === "agents" && seg[2] === "prompt" && seg[3] === "preview")
-    return { rendered: String(b.template ?? "").replace(/\{\{\.(\w+)\}\}/g, "«$1»") };
-  if (seg[0] === "agents" && seg[2] === "visibility" && m === "GET") return D.agentDetail(seg[1]).visibility;
+  if (seg[0] === "agents" && seg[2] === "prompts") return { versions: structuredClone(getMockAgentDetail(decodeURIComponent(seg[1])).versions) };
+  if (seg[0] === "agents" && seg[2] === "variables") return { variables: structuredClone(getMockAgentDetail(decodeURIComponent(seg[1])).variables) };
+  if (seg[0] === "agents" && seg[2] === "prompt" && seg.length === 3 && m === "PUT") {
+    const key = decodeURIComponent(seg[1]);
+    const detail = getMockAgentDetail(key);
+    const tmpl = String(b.template ?? "");
+    const allowed = new Set(detail.variables.map((v) => v.name));
+    const check = validateMockGoTemplate(tmpl, allowed);
+    if (check.error) throw new Error(check.error);
+    const nextVersion = (detail.versions[0]?.version ?? 0) + 1;
+    detail.prompt = tmpl;
+    detail.versions.unshift({
+      version: nextVersion,
+      ts: new Date().toISOString(),
+      note: String(b.note ?? ""),
+      updated_by: "ui",
+      template_text: tmpl,
+    });
+    return { version: nextVersion };
+  }
+  if (seg[0] === "agents" && seg[2] === "prompt" && seg[3] === "reset" && m === "POST") {
+    const key = decodeURIComponent(seg[1]);
+    const detail = getMockAgentDetail(key);
+    const def = detail.default_prompt;
+    if (!def) throw new Error("该 Agent 没有内置默认提示词");
+    const nextVersion = (detail.versions[0]?.version ?? 0) + 1;
+    detail.prompt = def;
+    detail.versions.unshift({
+      version: nextVersion,
+      ts: new Date().toISOString(),
+      note: "恢复内置默认",
+      updated_by: "ui",
+      template_text: def,
+    });
+    return { version: nextVersion };
+  }
+  if (seg[0] === "agents" && seg[2] === "prompt" && seg[3] === "rollback" && m === "POST") {
+    const key = decodeURIComponent(seg[1]);
+    const detail = getMockAgentDetail(key);
+    const targetVer = Number(b.version);
+    const found = detail.versions.find((v) => v.version === targetVer);
+    if (!found) throw new Error("目标版本不存在");
+    const nextVersion = (detail.versions[0]?.version ?? 0) + 1;
+    detail.prompt = found.template_text;
+    detail.versions.unshift({
+      version: nextVersion,
+      ts: new Date().toISOString(),
+      note: `回滚至 v${targetVer}`,
+      updated_by: "ui",
+      template_text: found.template_text,
+    });
+    return { version: nextVersion, rolled_back_from: targetVer, template_text: found.template_text };
+  }
+  if (seg[0] === "agents" && seg[2] === "prompt" && seg[3] === "preview") {
+    const key = decodeURIComponent(seg[1]);
+    const detail = getMockAgentDetail(key);
+    const tmpl = String(b.template ?? "");
+    const sample = (b.sample ?? {}) as Record<string, string>;
+    const allowed = new Set(detail.variables.map((v) => v.name));
+    const check = validateMockGoTemplate(tmpl, allowed);
+    const codeTail = detail.code_tail ?? "";
+    if (check.error) {
+      return { rendered: "", code_tail: codeTail, full_preview: "", referenced_vars: [], error: check.error };
+    }
+    const varMap = new Map(detail.variables.map((v) => [v.name, v.example]));
+    const rendered = tmpl.replace(/\{\{\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g, (_m, name: string) => {
+      const override = sample[name];
+      if (typeof override === "string" && override !== "") return override;
+      return varMap.get(name) ?? `«${name}»`;
+    });
+    const fullPreview = codeTail ? `${rendered}\n\n${codeTail}` : rendered;
+    return { rendered, code_tail: codeTail, full_preview: fullPreview, referenced_vars: check.vars };
+  }
+  if (seg[0] === "agents" && seg[2] === "wrapup" && seg.length === 3 && m === "PUT") {
+    const detail = getMockAgentDetail(decodeURIComponent(seg[1]));
+    detail.wrapup_prompt = String(b.prompt ?? "");
+    if (b.max_turns !== undefined) detail.wrapup_max_turns = Math.max(0, Number(b.max_turns) || 0);
+    return { ok: true };
+  }
+  if (seg[0] === "agents" && seg[2] === "wrapup" && seg[3] === "reset" && m === "POST") {
+    const detail = getMockAgentDetail(decodeURIComponent(seg[1]));
+    detail.wrapup_prompt = "";
+    detail.wrapup_max_turns = 0;
+    return {
+      ok: true,
+      wrapup_default: detail.wrapup_default ?? "",
+      wrapup_max_turns_default: detail.wrapup_max_turns_default ?? 5,
+    };
+  }
+  if (seg[0] === "agents" && seg[2] === "wrapup" && seg[3] === "task-timeout" && seg.length === 4 && m === "PUT") {
+    const detail = getMockAgentDetail(decodeURIComponent(seg[1]));
+    detail.task_timeout_wrapup_prompt = String(b.prompt ?? "");
+    if (b.max_turns !== undefined) detail.task_timeout_wrapup_max_turns = Math.max(0, Number(b.max_turns) || 0);
+    return { ok: true };
+  }
+  if (seg[0] === "agents" && seg[2] === "wrapup" && seg[3] === "task-timeout" && seg[4] === "reset" && m === "POST") {
+    const detail = getMockAgentDetail(decodeURIComponent(seg[1]));
+    detail.task_timeout_wrapup_prompt = "";
+    detail.task_timeout_wrapup_max_turns = 0;
+    return {
+      ok: true,
+      task_timeout_wrapup_default: detail.task_timeout_wrapup_default ?? "",
+      task_timeout_wrapup_max_turns_default: detail.task_timeout_wrapup_max_turns_default ?? 0,
+    };
+  }
+  if (seg[0] === "agents" && seg[2] === "visibility" && m === "GET") return getMockAgentDetail(decodeURIComponent(seg[1])).visibility;
+
+  // ── F404 dual-mode prompt management ──
+  if (path === "/prompts/overview" && m === "GET") {
+    const modeParam = q.get("mode") || "all";
+    if (!["all", "general", "security"].includes(modeParam)) throw new Error("无效模式参数");
+    return buildMockPromptOverview(modeParam);
+  }
+  if (path === "/prompts/judge/reset" && m === "POST") {
+    mockJudgeConfig = { ...mockJudgeConfig, prompt: D.DEFAULT_MOCK_JUDGE_PROMPT };
+    return {
+      ok: true,
+      prompt: D.DEFAULT_MOCK_JUDGE_PROMPT,
+      default_prompt: D.DEFAULT_MOCK_JUDGE_PROMPT,
+      is_customized: false,
+    };
+  }
+  if (path === "/prompts/export" && m === "GET") {
+    const modeParam = (q.get("mode") || "all") as TaskMode | "all";
+    if (!["all", "general", "security"].includes(modeParam)) throw new Error("无效模式参数");
+    const includeBuiltins = q.get("include_builtin_templates") === "true" || q.get("include_builtin_templates") === "1";
+    const overview = buildMockPromptOverview(modeParam);
+    const exportAgents = overview.agents.map((a) => {
+      const d = getMockAgentDetail(a.key);
+      return {
+        key: a.key,
+        mode: a.mode,
+        system_prompt: d.prompt,
+        is_system_customized: a.is_system_customized,
+        wrapup_prompt: a.wrapup_prompt,
+        wrapup_max_turns: a.wrapup_max_turns,
+        ...(a.task_timeout_wrapup_supported
+          ? {
+              task_timeout_wrapup_prompt: a.task_timeout_wrapup_prompt,
+              task_timeout_wrapup_max_turns: a.task_timeout_wrapup_max_turns,
+            }
+          : {}),
+      };
+    });
+    const exportTemplates = mockPromptTemplates
+      .filter((t) => (modeParam === "all" || t.mode === modeParam) && (includeBuiltins || isMockTemplateModifiedFromSeed(t)))
+      .map((t) => ({
+        slug: t.slug || undefined,
+        mode: t.mode,
+        category: t.category,
+        name: t.name,
+        description: t.description,
+        content: t.content,
+        goal_hint: t.goal_hint,
+        tags: [...t.tags],
+        sort_order: t.sort_order,
+      }));
+    const pack: PromptPack = {
+      schema_version: 1,
+      exported_at: new Date().toISOString(),
+      mode: modeParam,
+      agents: exportAgents,
+      judge: {
+        prompt: mockJudgeConfig.prompt,
+        is_customized: mockJudgeConfig.prompt.trim() !== D.DEFAULT_MOCK_JUDGE_PROMPT.trim(),
+      },
+      templates: exportTemplates,
+    };
+    return pack;
+  }
+  if (path === "/prompts/import" && m === "POST") {
+    const dryRun = Boolean(b.dry_run);
+    const strategy = (String(b.conflict_strategy || "skip") as PromptImportConflictStrategy);
+    if (!["skip", "overwrite", "rename"].includes(strategy)) throw new Error("无效冲突策略");
+    const pack = b.pack as PromptPack | undefined;
+    if (!pack || pack.schema_version !== 1) throw new Error("不支持的提示词包版本，仅支持 schema_version=1");
+    const includeJudge = b.include_judge === undefined ? true : Boolean(b.include_judge);
+    const items: PromptPackImportItem[] = [];
+    const summary = {
+      agents_applied: 0,
+      agents_unchanged: 0,
+      agents_skipped: 0,
+      agents_failed: 0,
+      templates_created: 0,
+      templates_updated: 0,
+      templates_skipped: 0,
+      templates_failed: 0,
+      judge_updated: false,
+    };
+    let judgeErrored = false;
+
+    for (const aItem of pack.agents ?? []) {
+      const exists = D.agents.some((x) => x.key === aItem.key);
+      if (!exists) {
+        summary.agents_skipped += 1;
+        items.push({ kind: "agent", key: aItem.key, mode: aItem.mode, status: dryRun ? "would_skip" : "skipped", message: "未找到对应 Agent" });
+        continue;
+      }
+      const detail = getMockAgentDetail(aItem.key);
+      if (aItem.system_prompt !== undefined) {
+        const allowed = new Set(detail.variables.map((v) => v.name));
+        const check = validateMockGoTemplate(aItem.system_prompt, allowed);
+        if (check.error) {
+          summary.agents_failed += 1;
+          items.push({ kind: "agent", key: aItem.key, mode: detail.mode, status: "error", message: check.error });
+          continue;
+        }
+      }
+      const sysChanged = aItem.system_prompt !== undefined && aItem.system_prompt !== detail.prompt;
+      const wuChanged =
+        (aItem.wrapup_prompt !== undefined && aItem.wrapup_prompt !== (detail.wrapup_prompt ?? "")) ||
+        (aItem.wrapup_max_turns !== undefined && aItem.wrapup_max_turns !== (detail.wrapup_max_turns ?? 0));
+      const ttChanged =
+        Boolean(detail.task_timeout_wrapup_supported) &&
+        ((aItem.task_timeout_wrapup_prompt !== undefined &&
+          aItem.task_timeout_wrapup_prompt !== (detail.task_timeout_wrapup_prompt ?? "")) ||
+          (aItem.task_timeout_wrapup_max_turns !== undefined &&
+            aItem.task_timeout_wrapup_max_turns !== (detail.task_timeout_wrapup_max_turns ?? 0)));
+      if (!sysChanged && !wuChanged && !ttChanged) {
+        summary.agents_unchanged += 1;
+        items.push({ kind: "agent", key: aItem.key, mode: detail.mode, status: "unchanged", message: "无变更" });
+        continue;
+      }
+      if (!dryRun) {
+        if (sysChanged && aItem.system_prompt !== undefined) {
+          const nextVersion = (detail.versions[0]?.version ?? 0) + 1;
+          detail.prompt = aItem.system_prompt;
+          detail.versions.unshift({
+            version: nextVersion,
+            ts: new Date().toISOString(),
+            note: "导入提示词包",
+            updated_by: "import",
+            template_text: aItem.system_prompt,
+          });
+        }
+        if (aItem.wrapup_prompt !== undefined) detail.wrapup_prompt = aItem.wrapup_prompt;
+        if (aItem.wrapup_max_turns !== undefined) detail.wrapup_max_turns = Math.max(0, aItem.wrapup_max_turns);
+        if (detail.task_timeout_wrapup_supported) {
+          if (aItem.task_timeout_wrapup_prompt !== undefined) {
+            detail.task_timeout_wrapup_prompt = aItem.task_timeout_wrapup_prompt;
+          }
+          if (aItem.task_timeout_wrapup_max_turns !== undefined) {
+            detail.task_timeout_wrapup_max_turns = Math.max(0, aItem.task_timeout_wrapup_max_turns);
+          }
+        }
+      }
+      summary.agents_applied += 1;
+      items.push({
+        kind: "agent",
+        key: aItem.key,
+        mode: detail.mode,
+        status: dryRun ? "would_update" : "updated",
+        message: [sysChanged ? "系统提示词" : "", wuChanged ? "收尾提示词" : "", ttChanged ? "超时收尾" : ""]
+          .filter(Boolean)
+          .join("、"),
+      });
+    }
+
+    if (includeJudge && pack.judge?.prompt !== undefined) {
+      const nextJudgePrompt = pack.judge.prompt.trim() || D.DEFAULT_MOCK_JUDGE_PROMPT;
+      if (nextJudgePrompt === mockJudgeConfig.prompt.trim()) {
+        items.push({ kind: "judge", key: "llm_judge", status: "unchanged", message: "无变更" });
+      } else {
+        if (!dryRun) mockJudgeConfig = { ...mockJudgeConfig, prompt: nextJudgePrompt };
+        summary.judge_updated = true;
+        items.push({ kind: "judge", key: "llm_judge", status: dryRun ? "would_update" : "updated", message: "更新安全裁判提示词" });
+      }
+    }
+
+    for (const tItem of pack.templates ?? []) {
+      const name = normalizeMockTemplateName(tItem.name ?? "");
+      const content = String(tItem.content ?? "").trim();
+      if (!["general", "security"].includes(tItem.mode) || !name || !content) {
+        summary.templates_failed += 1;
+        items.push({ kind: "template", key: name || "(未命名)", mode: tItem.mode, status: "error", message: "模式、名称或正文无效" });
+        continue;
+      }
+      const existing =
+        (tItem.slug ? mockPromptTemplates.find((x) => x.slug === tItem.slug) : undefined) ??
+        mockPromptTemplates.find((x) => x.mode === tItem.mode && x.name.toLowerCase() === name.toLowerCase());
+      if (!existing) {
+        if (!dryRun) {
+          const now = new Date().toISOString();
+          mockPromptTemplates.push({
+            id: ++mockPromptTemplateSeq,
+            mode: tItem.mode,
+            category: (tItem.category || "custom").toLowerCase(),
+            name,
+            description: String(tItem.description ?? "").trim(),
+            content,
+            goal_hint: String(tItem.goal_hint ?? "").trim(),
+            tags: normalizeMockTags(tItem.tags),
+            is_builtin: false,
+            sort_order: typeof tItem.sort_order === "number" ? tItem.sort_order : 100,
+            created_at: now,
+            updated_at: now,
+          });
+        }
+        summary.templates_created += 1;
+        items.push({ kind: "template", key: name, mode: tItem.mode, status: dryRun ? "would_create" : "created", message: "新建模板" });
+        continue;
+      }
+      if (strategy === "skip") {
+        summary.templates_skipped += 1;
+        items.push({ kind: "template", key: name, mode: tItem.mode, status: dryRun ? "would_skip" : "skipped", message: "同名已存在（跳过）" });
+      } else if (strategy === "overwrite") {
+        if (!dryRun) {
+          existing.category = (tItem.category || existing.category).toLowerCase();
+          existing.name = name;
+          existing.description = String(tItem.description ?? "").trim();
+          existing.content = content;
+          existing.goal_hint = String(tItem.goal_hint ?? "").trim();
+          existing.tags = normalizeMockTags(tItem.tags);
+          existing.updated_at = new Date().toISOString();
+        }
+        summary.templates_updated += 1;
+        items.push({ kind: "template", key: name, mode: tItem.mode, status: dryRun ? "would_update" : "updated", message: "覆盖更新" });
+      } else {
+        let candidate = `${name} (导入)`;
+        let n = 2;
+        while (mockPromptTemplates.some((x) => x.mode === tItem.mode && x.name.toLowerCase() === candidate.toLowerCase())) {
+          candidate = `${name} (导入 ${n})`;
+          n += 1;
+        }
+        if (!dryRun) {
+          const now = new Date().toISOString();
+          mockPromptTemplates.push({
+            id: ++mockPromptTemplateSeq,
+            mode: tItem.mode,
+            category: (tItem.category || "custom").toLowerCase(),
+            name: candidate,
+            description: String(tItem.description ?? "").trim(),
+            content,
+            goal_hint: String(tItem.goal_hint ?? "").trim(),
+            tags: normalizeMockTags(tItem.tags),
+            is_builtin: false,
+            sort_order: 100,
+            created_at: now,
+            updated_at: now,
+          });
+        }
+        summary.templates_created += 1;
+        items.push({ kind: "template", key: candidate, mode: tItem.mode, status: dryRun ? "would_create" : "created", message: `重命名为「${candidate}」` });
+      }
+    }
+
+    const result: PromptPackImportResult = {
+      dry_run: dryRun,
+      ok: summary.agents_failed === 0 && summary.templates_failed === 0 && !judgeErrored,
+      summary,
+      items,
+    };
+    return result;
+  }
+
+  // ── prompt templates CRUD ──
+  if (path === "/prompt-templates" && m === "GET") {
+    const modeParam = q.get("mode") || "";
+    if (modeParam && !["all", "general", "security"].includes(modeParam)) throw new Error("无效模式参数");
+    const cat = (q.get("category") || "").trim().toLowerCase();
+    const tag = (q.get("tag") || "").trim().toLowerCase();
+    const needle = (q.get("q") || "").trim().toLowerCase();
+    const filtered = mockPromptTemplates
+      .filter((t) => {
+        if (modeParam && modeParam !== "all" && t.mode !== modeParam) return false;
+        if (cat && t.category.toLowerCase() !== cat) return false;
+        if (tag && !t.tags.some((x) => x.toLowerCase() === tag)) return false;
+        if (needle && !`${t.name} ${t.description} ${t.content} ${t.goal_hint}`.toLowerCase().includes(needle)) return false;
+        return true;
+      })
+      .sort((a, bItem) => a.sort_order - bItem.sort_order || bItem.updated_at.localeCompare(a.updated_at) || a.id - bItem.id);
+    return { templates: structuredClone(filtered) };
+  }
+  if (path === "/prompt-templates" && m === "POST") {
+    const mode = String(b.mode ?? "") as TaskMode;
+    if (mode !== "general" && mode !== "security") throw new Error("mode 必须为 general 或 security");
+    const name = normalizeMockTemplateName(String(b.name ?? ""));
+    const content = String(b.content ?? "").trim();
+    if (!name || !content) throw new Error("模板名称与正文不能为空");
+    if (mockPromptTemplates.some((t) => t.mode === mode && t.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error("当前模式下已存在同名提示词模板");
+    }
+    const now = new Date().toISOString();
+    const created: PromptTemplate = {
+      id: ++mockPromptTemplateSeq,
+      mode,
+      category: (String(b.category ?? "").trim().toLowerCase() || "custom"),
+      name,
+      description: String(b.description ?? "").trim(),
+      content,
+      goal_hint: String(b.goal_hint ?? "").trim(),
+      tags: normalizeMockTags(b.tags),
+      is_builtin: false,
+      sort_order: typeof b.sort_order === "number" ? Math.min(100000, Math.max(0, Math.floor(b.sort_order))) : 100,
+      created_at: now,
+      updated_at: now,
+    };
+    mockPromptTemplates.push(created);
+    return structuredClone(created);
+  }
+  if (seg[0] === "prompt-templates" && seg.length === 2) {
+    const id = Number(seg[1]);
+    const idx = mockPromptTemplates.findIndex((t) => t.id === id);
+    if (idx < 0) throw new Error("提示词模板不存在");
+    if (m === "GET") return structuredClone(mockPromptTemplates[idx]);
+    if (m === "PATCH") {
+      const cur = mockPromptTemplates[idx];
+      const nextMode = b.mode !== undefined ? (String(b.mode) as TaskMode) : cur.mode;
+      if (cur.is_builtin && nextMode !== cur.mode) throw new Error("内置模板不可切换工作模式");
+      if (nextMode !== "general" && nextMode !== "security") throw new Error("无效工作模式");
+      const nextName = b.name !== undefined ? normalizeMockTemplateName(String(b.name)) : cur.name;
+      const nextContent = b.content !== undefined ? String(b.content).trim() : cur.content;
+      if (!nextName || !nextContent) throw new Error("模板名称与正文不能为空");
+      if (
+        mockPromptTemplates.some(
+          (t) => t.id !== id && t.mode === nextMode && t.name.toLowerCase() === nextName.toLowerCase(),
+        )
+      ) {
+        throw new Error("当前模式下已存在同名提示词模板");
+      }
+      const updated: PromptTemplate = {
+        ...cur,
+        mode: nextMode,
+        category: b.category !== undefined ? String(b.category).trim().toLowerCase() || "custom" : cur.category,
+        name: nextName,
+        description: b.description !== undefined ? String(b.description).trim() : cur.description,
+        content: nextContent,
+        goal_hint: b.goal_hint !== undefined ? String(b.goal_hint).trim() : cur.goal_hint,
+        tags: b.tags !== undefined ? normalizeMockTags(b.tags) : cur.tags,
+        sort_order:
+          typeof b.sort_order === "number" ? Math.min(100000, Math.max(0, Math.floor(b.sort_order))) : cur.sort_order,
+        updated_at: new Date().toISOString(),
+      };
+      mockPromptTemplates[idx] = updated;
+      return structuredClone(updated);
+    }
+    if (m === "DELETE") {
+      if (mockPromptTemplates[idx].is_builtin) throw new Error("内置模板不可删除，可复制后编辑或恢复默认");
+      mockPromptTemplates.splice(idx, 1);
+      return { deleted: id };
+    }
+  }
+  if (seg[0] === "prompt-templates" && seg.length === 3 && seg[2] === "duplicate" && m === "POST") {
+    const id = Number(seg[1]);
+    const orig = mockPromptTemplates.find((t) => t.id === id);
+    if (!orig) throw new Error("提示词模板不存在");
+    let candidate = normalizeMockTemplateName(String(b.name ?? ""));
+    if (!candidate) {
+      candidate = `${orig.name} (副本)`;
+      let n = 2;
+      while (mockPromptTemplates.some((t) => t.mode === orig.mode && t.name.toLowerCase() === candidate.toLowerCase())) {
+        candidate = `${orig.name} (副本 ${n})`;
+        n += 1;
+      }
+    } else if (mockPromptTemplates.some((t) => t.mode === orig.mode && t.name.toLowerCase() === candidate.toLowerCase())) {
+      throw new Error("当前模式下已存在同名提示词模板");
+    }
+    const now = new Date().toISOString();
+    const dup: PromptTemplate = {
+      ...structuredClone(orig),
+      id: ++mockPromptTemplateSeq,
+      slug: undefined,
+      name: candidate,
+      is_builtin: false,
+      sort_order: 100,
+      created_at: now,
+      updated_at: now,
+    };
+    mockPromptTemplates.push(dup);
+    return structuredClone(dup);
+  }
+  if (seg[0] === "prompt-templates" && seg.length === 3 && seg[2] === "reset" && m === "POST") {
+    const id = Number(seg[1]);
+    const idx = mockPromptTemplates.findIndex((t) => t.id === id);
+    if (idx < 0) throw new Error("提示词模板不存在");
+    const cur = mockPromptTemplates[idx];
+    const seed = cur.is_builtin && cur.slug ? D.mockPromptTemplatesSeed.find((s) => s.slug === cur.slug) : undefined;
+    if (!seed) throw new Error("仅内置模板支持恢复默认");
+    const restored: PromptTemplate = {
+      ...structuredClone(seed),
+      id: cur.id,
+      created_at: cur.created_at,
+      updated_at: new Date().toISOString(),
+    };
+    mockPromptTemplates[idx] = restored;
+    return structuredClone(restored);
+  }
 
   // ── conversations ──
   if (path === "/conversations" && m === "GET") {
@@ -2491,17 +3141,21 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     };
   }
   if (path === "/intercept/tool-config") return { enabled_tools: ["bash"] };
-  if (path === "/intercept/judge" && m === "GET")
-    return {
-      enabled: false,
-      profile_id: 0,
-      prompt: "",
-      timeout_seconds: 15,
-      fail_action: "allow",
-      ask_timeout_seconds: 300,
-      ask_timeout_action: "deny",
+  if (path === "/intercept/judge" && m === "GET") return structuredClone(mockJudgeConfig);
+  if (path === "/intercept/judge" && m === "PUT") {
+    mockJudgeConfig = {
+      enabled: Boolean(b.enabled),
+      profile_id: Number(b.profile_id) || 0,
+      prompt: String(b.prompt ?? "").trim() || D.DEFAULT_MOCK_JUDGE_PROMPT,
+      timeout_seconds: Math.max(1, Number(b.timeout_seconds) || 30),
+      fail_action: (["allow", "ask", "deny"].includes(String(b.fail_action)) ? String(b.fail_action) : "ask") as JudgeConfig["fail_action"],
+      ask_timeout_seconds: Math.max(1, Number(b.ask_timeout_seconds) || 300),
+      ask_timeout_action: (["allow", "deny"].includes(String(b.ask_timeout_action))
+        ? String(b.ask_timeout_action)
+        : "deny") as JudgeConfig["ask_timeout_action"],
     };
-  if (path === "/intercept/judge" && m === "PUT") return { ok: true };
+    return { ok: true };
+  }
   if (path === "/intercept/judge/usage" && m === "GET")
     return {
       calls: 0,

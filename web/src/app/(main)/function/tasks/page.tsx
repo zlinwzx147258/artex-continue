@@ -3487,6 +3487,53 @@ function CreateTaskSheet({
       .catch(() => setCompanies([]));
   }, []);
 
+  // Deep-link prefill from /system/prompts (?create=1&mode=...&preset_id=...).
+  // Reads window.location.search inside useEffect so static export stays Suspense-free.
+  React.useEffect(() => {
+    const url = new URL(window.location.href);
+    const shouldCreate = url.searchParams.get("create") === "1";
+    const rawMode = url.searchParams.get("mode");
+    const modeParam: TaskMode | null = rawMode === "general" || rawMode === "security" ? rawMode : null;
+    const rawPreset = url.searchParams.get("preset_id");
+    const presetId = rawPreset ? Number(rawPreset) : Number.NaN;
+    const hasValidPreset = Number.isInteger(presetId) && presetId > 0;
+
+    if (!shouldCreate && !hasValidPreset) return;
+
+    url.searchParams.delete("create");
+    url.searchParams.delete("mode");
+    url.searchParams.delete("preset_id");
+    window.history.replaceState(null, "", url);
+
+    if (!hasValidPreset) {
+      if (modeParam) setTaskMode(modeParam);
+      setOpen(true);
+      return;
+    }
+
+    const ac = new AbortController();
+    api
+      .getPromptTemplate(presetId, ac.signal)
+      .then((tpl) => {
+        if (ac.signal.aborted) return;
+        setTaskMode(modeParam ?? tpl.mode);
+        setDescription(tpl.content);
+        setGoal(tpl.goal_hint || tpl.description || "");
+        setSelectedTemplateID(null);
+        setOpen(true);
+        toast.success(`已载入提示词模板「${tpl.name}」`);
+      })
+      .catch((err) => {
+        if (ac.signal.aborted) return;
+        if (err instanceof Error && err.name === "AbortError") return;
+        toast.error(`载入提示词模板失败：${err instanceof Error ? err.message : String(err)}`);
+      });
+
+    return () => {
+      ac.abort();
+    };
+  }, []);
+
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.
   async function pickFiles(files: FileList | null) {

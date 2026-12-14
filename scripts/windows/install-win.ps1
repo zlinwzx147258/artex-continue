@@ -41,6 +41,12 @@
     Default recording proxy address shown in next-step instructions.
     Default: 127.0.0.1:8788
 
+.PARAMETER DefaultMode
+    Initial default work mode written to config.json: 'general' (General Autonomous
+    Work Mode) or 'security' (Security Assessment Mode with original built-in
+    security prompts). If omitted, reads ARTEX_DEFAULT_MODE or prompts interactively
+    when writing config.json. Both modes remain built in and switchable anytime.
+
 .PARAMETER SkipBuild
     Skip Node/npm frontend build and Go compilation (use an existing artex.exe).
 
@@ -52,6 +58,9 @@
 
 .EXAMPLE
     .\scripts\windows\install-win.ps1 -PgBinDir .\pgsql\bin -PgPort 5433 -Addr :8787
+
+.EXAMPLE
+    .\scripts\windows\install-win.ps1 -DefaultMode general -ForceConfig
 
 .EXAMPLE
     .\scripts\windows\install-win.ps1 -SkipBuild -DbPassword "StrongPassword123"
@@ -67,6 +76,8 @@ param(
     [string]$DbPassword = '',
     [string]$Addr = ':8787',
     [string]$Proxy = '127.0.0.1:8788',
+    [ValidateSet('', 'general', 'security')]
+    [string]$DefaultMode = '',
     [switch]$SkipBuild,
     [switch]$ForceConfig
 )
@@ -439,6 +450,99 @@ function Ensure-DatabaseExists {
     }
 }
 
+function Test-IsInteractiveSession {
+    if (-not [Environment]::UserInteractive) {
+        return $false
+    }
+    try {
+        if ([Console]::IsInputRedirected) {
+            return $false
+        }
+    }
+    catch {
+        return $false
+    }
+    try {
+        if ($null -ne $Host -and $Host.Name -eq 'ServerRemoteHost') {
+            return $false
+        }
+    }
+    catch {
+    }
+    return $true
+}
+
+function Read-ConfigDefaultMode {
+    param([string]$ConfigFile)
+    if (-not (Test-Path -LiteralPath $ConfigFile)) {
+        return ''
+    }
+    try {
+        $raw = [System.IO.File]::ReadAllText($ConfigFile, [System.Text.Encoding]::UTF8)
+        $parsed = $raw | ConvertFrom-Json
+        if ($null -ne $parsed) {
+            $prop = $parsed.PSObject.Properties['default_task_mode']
+            if ($null -ne $prop -and -not [string]::IsNullOrWhiteSpace([string]$prop.Value)) {
+                $v = ([string]$prop.Value).Trim().ToLowerInvariant()
+                if ($v -eq 'general' -or $v -eq 'security') {
+                    return $v
+                }
+            }
+        }
+    }
+    catch {
+    }
+    return ''
+}
+
+function Select-DefaultTaskMode {
+    param([string]$RequestedMode)
+
+    if (-not [string]::IsNullOrWhiteSpace($RequestedMode)) {
+        return $RequestedMode.Trim().ToLowerInvariant()
+    }
+
+    $envRaw = if (Test-Path Env:ARTEX_DEFAULT_MODE) { [string]$env:ARTEX_DEFAULT_MODE } else { '' }
+    if (-not [string]::IsNullOrWhiteSpace($envRaw)) {
+        $envNorm = $envRaw.Trim().ToLowerInvariant()
+        if ($envNorm -eq 'general' -or $envNorm -eq 'security') {
+            Write-Info "Using ARTEX_DEFAULT_MODE=$envNorm from environment."
+            return $envNorm
+        }
+        Write-Warn "Ignoring invalid ARTEX_DEFAULT_MODE='$envRaw' (expected 'general' or 'security')."
+    }
+
+    if (-not (Test-IsInteractiveSession)) {
+        Write-Info "Non-interactive session detected; defaulting initial mode to 'security' (pass -DefaultMode general|security to preselect)."
+        return 'security'
+    }
+
+    Write-Host ''
+    Write-Host 'Select initial default work mode:' -ForegroundColor Cyan
+    Write-Host '  [1] general  - General Autonomous Work Mode (24h software eng / research / data / ops)'
+    Write-Host '  [2] security - Security Assessment Mode (original built-in security prompts & pentest workflow)'
+    Write-Host '  Note: Both modes and all original security prompts are built in and switchable anytime in the UI or /setup.' -ForegroundColor DarkGray
+
+    while ($true) {
+        $ans = Read-Host 'Choose initial mode [1=general, 2=security] (default: 2 / security)'
+        if ($null -eq $ans) {
+            return 'security'
+        }
+        switch ($ans.Trim().ToLowerInvariant()) {
+            '' { return 'security' }
+            '2' { return 'security' }
+            'security' { return 'security' }
+            's' { return 'security' }
+            '1' { return 'general' }
+            'general' { return 'general' }
+            'g' { return 'general' }
+            default {
+                Write-Warn "Invalid choice '$ans'. Enter 1 (general) or 2 (security)."
+            }
+        }
+    }
+}
+
 function Format-DisplayUrl {
     param([string]$ListenAddr)
     $a = $ListenAddr.Trim()
@@ -627,14 +731,20 @@ try {
     }
 
     # 3. Generate config.json (preserve existing unless -ForceConfig)
+    $chosenMode = ''
     if ((Test-Path -LiteralPath $configPath) -and (-not $ForceConfig)) {
         Write-Ok "Existing config.json preserved (pass -ForceConfig to overwrite)."
         if ($generatedPassword) {
             Write-Warn 'A brand-new PostgreSQL cluster was initialized with a newly generated password, but existing config.json was NOT overwritten.'
             Write-Warn 'Re-run with -ForceConfig (or pass -DbPassword matching your config.json) so ARTEX can authenticate.'
         }
+        if (-not [string]::IsNullOrWhiteSpace($DefaultMode)) {
+            Write-Warn "Existing config.json preserved; pass -ForceConfig to apply -DefaultMode '$DefaultMode' (or change mode anytime in /setup or the UI)."
+        }
+        $chosenMode = Read-ConfigDefaultMode -ConfigFile $configPath
     }
     else {
+        $chosenMode = Select-DefaultTaskMode -RequestedMode $DefaultMode
         $cfgObj = [ordered]@{
             database = [ordered]@{
                 host        = $DbHost
@@ -645,12 +755,13 @@ try {
                 sslmode     = 'disable'
                 auto_create = $false
             }
-            skill_dir = ''
-            integrity = 'current'
+            skill_dir         = ''
+            integrity         = 'current'
+            default_task_mode = $chosenMode
         }
         $jsonText = ($cfgObj | ConvertTo-Json -Depth 4) + "`r`n"
         Write-Utf8NoBom -FilePath $configPath -Content $jsonText
-        Write-Ok "Wrote $configPath (UTF-8 without BOM)."
+        Write-Ok "Wrote $configPath (UTF-8 without BOM; default_task_mode=$chosenMode)."
         if ($usedExistingPgWithoutPassword) {
             Write-Warn "PostgreSQL was already running and -DbPassword was not provided; set database.password in config.json before starting ARTEX."
         }
@@ -808,6 +919,12 @@ try {
     $proxyLabel = if ([string]::IsNullOrEmpty($Proxy)) { 'disabled' } else { $Proxy }
     $proxyPsArg = if ([string]::IsNullOrEmpty($Proxy)) { '""' } else { $Proxy }
     $proxyBatArg = if ([string]::IsNullOrEmpty($Proxy)) { '-proxy=' } else { "-proxy $Proxy" }
+    $modeLabel = if ([string]::IsNullOrWhiteSpace($chosenMode)) {
+        'security (default; switchable anytime in /setup or UI)'
+    }
+    else {
+        "$chosenMode (switchable anytime in /setup or UI)"
+    }
     Write-Host ''
     Write-Host '======================================================' -ForegroundColor Green
     Write-Host '  ARTEX Continue is ready!' -ForegroundColor Green
@@ -815,6 +932,7 @@ try {
     Write-Host "  Web UI : $displayUrl"
     Write-Host "  Proxy  : $proxyLabel"
     Write-Host "  Config : $configPath"
+    Write-Host "  Mode   : $modeLabel"
     Write-Host ''
     Write-Host 'Next steps:' -ForegroundColor Cyan
     if ($Addr -ne ':8787' -or $Proxy -ne '127.0.0.1:8788' -or $PgPort -ne 5432 -or $PgDataDir -ne '.\pgdata') {

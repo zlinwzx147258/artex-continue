@@ -247,6 +247,10 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
+	// initialDefaultTaskMode holds the optional startup default from config.json
+	// or ARTEX_DEFAULT_MODE ("general" | "security" | ""). Used only when the DB
+	// setting settings.default_task_mode is unset/empty.
+	initialDefaultTaskMode string
 }
 
 // Settings keys the UI toggles at runtime.
@@ -519,17 +523,60 @@ func (m *Manager) SetNoaCompaction(on bool) error {
 	return m.pg.SetBool(settingNoaCompaction, on)
 }
 
-// DefaultTaskMode returns the platform's default task mode ("security" | "general").
-// Unset or invalid values safely default to "security".
-func (m *Manager) DefaultTaskMode() string {
-	if m == nil || m.pg == nil {
+// SetInitialDefaultTaskMode configures the startup fallback default task mode
+// (from config.json / ARTEX_DEFAULT_MODE) used before a value is persisted in
+// PostgreSQL settings. Empty string clears the fallback; valid values
+// ("general" | "security", case-insensitive) are stored normalized; invalid
+// non-empty values are ignored.
+func (m *Manager) SetInitialDefaultTaskMode(raw string) {
+	if m == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(raw)
+	val := ""
+	if trimmed != "" {
+		norm, err := pgdb.NormalizeTaskMode(trimmed)
+		if err != nil {
+			return
+		}
+		val = norm
+	}
+	m.mu.Lock()
+	m.initialDefaultTaskMode = val
+	m.mu.Unlock()
+}
+
+func (m *Manager) fallbackDefaultTaskMode() string {
+	if m == nil {
 		return pgdb.TaskModeSecurity
+	}
+	m.mu.RLock()
+	initMode := m.initialDefaultTaskMode
+	m.mu.RUnlock()
+	if pgdb.ValidTaskMode(initMode) {
+		return initMode
+	}
+	return pgdb.TaskModeSecurity
+}
+
+// DefaultTaskMode returns the platform's default task mode ("security" | "general").
+// Precedence: PostgreSQL settings.default_task_mode > configured initial default
+// (config.json / ARTEX_DEFAULT_MODE) > "security".
+func (m *Manager) DefaultTaskMode() string {
+	if m == nil {
+		return pgdb.TaskModeSecurity
+	}
+	if m.pg == nil {
+		return m.fallbackDefaultTaskMode()
 	}
 	v, ok, err := m.pg.GetSetting(settingDefaultTaskMode)
-	if err != nil || !ok {
-		return pgdb.TaskModeSecurity
+	if err != nil || !ok || strings.TrimSpace(v) == "" {
+		return m.fallbackDefaultTaskMode()
 	}
-	return normalizeTaskModeOrDefault(v)
+	if mode, err := pgdb.NormalizeTaskMode(v); err == nil {
+		return mode
+	}
+	return m.fallbackDefaultTaskMode()
 }
 
 // SetDefaultTaskMode validates and persists the platform's default task mode.

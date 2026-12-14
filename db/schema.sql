@@ -1661,3 +1661,27 @@ CREATE INDEX IF NOT EXISTS idx_task_deliverables_task ON task_deliverables(task_
 CREATE INDEX IF NOT EXISTS idx_task_deliverables_kind ON task_deliverables(task_id, kind, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_task_deliverables_node ON task_deliverables(node_id) WHERE node_id IS NOT NULL;
 DO $f132$ DECLARE d text; BEGIN SELECT replace(pg_get_triggerdef(t.oid),' ON public.',' ON ') INTO d FROM pg_trigger t WHERE t.tgrelid='task_deliverables'::regclass AND t.tgname='trg_task_deliverables_upd' AND NOT t.tgisinternal; IF d IS DISTINCT FROM $q$CREATE TRIGGER trg_task_deliverables_upd BEFORE UPDATE ON task_deliverables FOR EACH ROW EXECUTE FUNCTION set_updated_at()$q$ THEN DROP TRIGGER IF EXISTS trg_task_deliverables_upd ON task_deliverables; CREATE TRIGGER trg_task_deliverables_upd BEFORE UPDATE ON task_deliverables FOR EACH ROW EXECUTE FUNCTION set_updated_at(); END IF; END $f132$;
+
+-- =====================================================================
+-- O. 双模式提示词模板库 (Dual-Mode Prompt Templates / Presets, F404)
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS prompt_templates (
+    id          BIGSERIAL PRIMARY KEY,
+    slug        TEXT UNIQUE,
+    mode        TEXT NOT NULL DEFAULT 'general'
+                  CHECK (mode IN ('general', 'security')),
+    category    TEXT NOT NULL DEFAULT 'custom',
+    name        TEXT NOT NULL,
+    nkey        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    content     TEXT NOT NULL,
+    goal_hint   TEXT NOT NULL DEFAULT '',
+    tags        JSONB NOT NULL DEFAULT '[]',
+    is_builtin  BOOLEAN NOT NULL DEFAULT false,
+    sort_order  INTEGER NOT NULL DEFAULT 100,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (mode, nkey)
+);
+CREATE INDEX IF NOT EXISTS idx_prompt_templates_mode_sort ON prompt_templates(mode, sort_order ASC, id ASC);
+DO $f132$ DECLARE d text; BEGIN SELECT replace(pg_get_triggerdef(t.oid),' ON public.',' ON ') INTO d FROM pg_trigger t WHERE t.tgrelid='prompt_templates'::regclass AND t.tgname='trg_prompt_templates_upd' AND NOT t.tgisinternal; IF d IS DISTINCT FROM $q$CREATE TRIGGER trg_prompt_templates_upd BEFORE UPDATE ON prompt_templates FOR EACH ROW EXECUTE FUNCTION set_updated_at()$q$ THEN DROP TRIGGER IF EXISTS trg_prompt_templates_upd ON prompt_templates; CREATE TRIGGER trg_prompt_templates_upd BEFORE UPDATE ON prompt_templates FOR EACH ROW EXECUTE FUNCTION set_updated_at(); END IF; END $f132$;

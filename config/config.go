@@ -64,6 +64,13 @@ type Config struct {
 	// Unrecognised values are rejected (not silently ignored) by the caller's
 	// policy parser — a typo in a security setting must not mean "do nothing".
 	Integrity string `json:"integrity"`
+
+	// DefaultTaskMode is the initial default task mode ("general" | "security" | "")
+	// used before the user persists default_task_mode in PostgreSQL settings (via
+	// first-run /setup or PUT /api/settings). Precedence:
+	//   env ARTEX_DEFAULT_MODE  >  config file (default_task_mode)  >  ""
+	// Empty means unset (Manager.DefaultTaskMode falls back to "security").
+	DefaultTaskMode string `json:"default_task_mode,omitempty"`
 }
 
 // BaseDir is the directory that anchors all runtime artifacts (config.json and
@@ -132,21 +139,35 @@ func Path() string {
 	return candidates[0]
 }
 
-// Load reads and parses the config file. A missing/unreadable file yields a zero
-// Config (so callers fall back to defaults) rather than an error.
+// Load reads and parses the config file, then applies environment overrides
+// carried on Config (currently ARTEX_DEFAULT_MODE). A missing/unreadable file
+// yields a zero file-backed Config (so callers fall back to defaults and env
+// overrides still take effect) rather than an error.
 //
-// A file that exists but does not parse also yields a zero Config (callers rely on
-// that), but it is reported — see warnBadConfig for why it is both loud and
-// once-per-path rather than per call.
+// A file that exists but does not parse also yields a zero file-backed Config
+// (callers rely on that), but it is reported — see warnBadConfig for why it is
+// both loud and once-per-path rather than per call.
 func Load() Config {
 	var c Config
 	path := Path()
 	b, err := os.ReadFile(path)
-	if err != nil {
-		return c
+	if err == nil {
+		if err := json.Unmarshal(b, &c); err != nil {
+			warnBadConfig(path, err)
+		}
 	}
-	if err := json.Unmarshal(b, &c); err != nil {
-		warnBadConfig(path, err)
+	if mode, ok := normalizeDefaultTaskMode(c.DefaultTaskMode); ok {
+		c.DefaultTaskMode = mode
+	} else {
+		warnBadDefaultTaskMode("配置文件 "+path+" (default_task_mode)", c.DefaultTaskMode)
+		c.DefaultTaskMode = ""
+	}
+	if rawEnv := strings.TrimSpace(os.Getenv(defaultTaskModeEnv)); rawEnv != "" {
+		if mode, ok := normalizeDefaultTaskMode(rawEnv); ok {
+			c.DefaultTaskMode = mode
+		} else {
+			warnBadDefaultTaskMode("环境变量 "+defaultTaskModeEnv, rawEnv)
+		}
 	}
 	return c
 }
@@ -181,7 +202,55 @@ func warnBadConfig(path string, err error) {
 var (
 	warnedConfigMu    sync.Mutex
 	warnedConfigPaths = map[string]bool{}
+
+	warnedDefaultModeMu   sync.Mutex
+	warnedDefaultModeKeys = map[string]bool{}
 )
+
+// defaultTaskModeEnv is the environment override for Config.DefaultTaskMode.
+const defaultTaskModeEnv = "ARTEX_DEFAULT_MODE"
+
+// normalizeDefaultTaskMode trims and lowercases raw and accepts "", "general",
+// or "security". Any other non-empty string returns ("", false).
+func normalizeDefaultTaskMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", true
+	case "general":
+		return "general", true
+	case "security":
+		return "security", true
+	default:
+		return "", false
+	}
+}
+
+// warnBadDefaultTaskMode reports an unrecognised default task mode once per
+// (source, raw value) pair so repeated Load() calls do not spam logs.
+func warnBadDefaultTaskMode(source, raw string) {
+	key := source + "\x00" + raw
+	warnedDefaultModeMu.Lock()
+	defer warnedDefaultModeMu.Unlock()
+	if warnedDefaultModeKeys[key] {
+		return
+	}
+	if warnedDefaultModeKeys == nil {
+		warnedDefaultModeKeys = map[string]bool{}
+	}
+	warnedDefaultModeKeys[key] = true
+	log.Printf("[config] %s 中的默认模式 %q 无效（仅支持 general / security），已忽略", source, raw)
+}
+
+// DefaultTaskMode returns the configured initial default task mode ("general" |
+// "security" | "") with precedence:
+//
+//	env ARTEX_DEFAULT_MODE  >  config file (default_task_mode)  >  ""
+//
+// Invalid non-empty values are logged once and ignored. An empty return value
+// means unset (Manager.DefaultTaskMode falls back to "security").
+func DefaultTaskMode() string {
+	return Load().DefaultTaskMode
+}
 
 // SkillDir returns the skill root directory with precedence:
 //

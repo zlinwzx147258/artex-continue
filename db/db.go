@@ -783,6 +783,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultAssetInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed asset intercept rules v3: %w", err)
 	}
+	if err := d.seedBuiltinPromptTemplates(); err != nil {
+		return fmt.Errorf("seed prompt templates: %w", err)
+	}
 	return nil
 }
 

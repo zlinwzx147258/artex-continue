@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### 双模式提示词管理中心与默认模式选择（Batch 56 / F404）
+
+#### 新增的功能
+- **双模式提示词管理中心（`/system/prompts`）**：新增「系统 → 提示词管理」独立工作台，顶置 **「通用工作模式（`general`）」**（5 个内置通用角色 + 6 套通用场景模板）与 **「安全渗透模式（`security`）」**（8 个原版安全角色 + 5 套授权评估与防御审计模板）双模式切换卡片；**100% 完整保留双模式改造前全部原始默认网安系统提示词**，支持随时版本对比、历史回滚与一键恢复原版默认（自定义共享角色在双模式下协同可见）。
+- **角色系统提示词深度编辑、只读尾段预览与双版本 Diff**：支持角色专属/全局变量胶囊光标插入、服务端 Go `text/template` 实时渲染预览及运行时**只读代码固定注入尾段（`code_tail`）**透明展示；支持在「当前未保存草稿」「原版/内置默认」与任意历史版本之间执行 Unified / Side-by-Side 逐行 Diff 对比，提供指定历史版本一键无损回滚（`POST /api/agents/{key}/prompt/rollback`）及全量 13 个内置角色（补齐 `reporter` / `retester`）一键恢复默认。
+- **收尾结算与安全裁判提示词专页**：统一纳管各角色的单轮步数/时长耗尽收尾提示词与轮数、核心编排/执行角色（`worker` / `planner` / `general_worker` / `general_planner`）的任务级总超时收尾提示词与轮数，以及工具拦截门禁的安全兜底裁判模型提示词（支持与默认词弹窗 Diff 及 `POST /api/prompts/judge/reset` 一键恢复默认）。
+- **双模式场景提示词模板库（`prompt_templates`）**：以 F131/F132 无锁幂等 DDL 新增 `prompt_templates` 表与 11 套内置双模式场景模板（6 套 `general` + 5 套 `security`），提供 `/api/prompt-templates` 全套 CRUD、`duplicate` 克隆复制与 `reset` 内置模板恢复默认接口；支持一键 **「应用到新任务」**（自动携带对应工作模式、提示词正文与推荐验收目标 `goal_hint` 拉起新建任务弹窗）与 **「应用到对话」**（联动 `/chat` 匹配当前模式推荐助手并预填输入框）。
+- **JSON 提示词包导出与 `dry_run` 预检导入**：新增 `GET /api/prompts/export` 与 `POST /api/prompts/import`（`schema_version: 1`），支持按 `general` / `security` / `all` 导出角色系统提示词、收尾词、安全裁判词与场景模板；导入内置 `dry_run` 零写入逐项变更预检表与 `skip` / `overwrite` / `rename` 三种同名冲突策略。
+- **安装期与首次 `/setup` 默认工作模式选择**：Windows 原生 `scripts/windows/install-win.ps1` 新增 `-DefaultMode general|security` 参数与交互式模式选择；Linux/macOS `install.sh` 新增交互式模式引导与 `ARTEX_DEFAULT_MODE` 支持；`config.json`（`default_task_mode`）、`.env.example` 与 `docker-compose.yml`（`ARTEX_DEFAULT_MODE`）贯通启动默认模式优先级链（数据库持久化设置 > `ARTEX_DEFAULT_MODE` > `config.json` `default_task_mode` > 默认 `security`）；首次访问 `/setup` 初始化密码时提供双卡片默认模式选择器（`GET /api/auth/status` 回显预设值，`POST /api/auth/init` 原子持久化），两种模式及原版默认提示词始终完整内置并可随时切换。
+
 ## [0.4.0] - 2026-12-14 (artex-continue)
 
 > **ARTEX Continue 开源延续版**：基于已归档的 `v0.3.15` 上游源码基线完成 **55 个批次** 的持续架构演进与工程排雷，实现 100% 全源码可构建，并正式推出 **双模式 24h 自主工作平台**。

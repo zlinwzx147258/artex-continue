@@ -36,6 +36,52 @@ reuse_stale_frontend_notice(){
 }
 rand(){ head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24; }
 
+SELECTED_DEFAULT_MODE=""
+select_default_mode(){
+  local raw="${ARTEX_DEFAULT_MODE:-}"
+  if [ -n "$raw" ]; then
+    local norm
+    norm="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    case "$norm" in
+      general|security)
+        SELECTED_DEFAULT_MODE="$norm"
+        info "使用环境变量 ARTEX_DEFAULT_MODE=${SELECTED_DEFAULT_MODE}"
+        return 0 ;;
+      *)
+        warn "忽略无效的环境变量 ARTEX_DEFAULT_MODE=${raw}（仅支持 general / security）" ;;
+    esac
+  fi
+
+  if [ ! -t 0 ]; then
+    SELECTED_DEFAULT_MODE="security"
+    info "非交互终端：默认工作模式设为 security（可通过环境变量 ARTEX_DEFAULT_MODE=general|security 预设）"
+    return 0
+  fi
+
+  echo ""
+  echo "请选择初始默认工作模式："
+  echo "  1) 通用工作模式 (general — 24h 自主研发 / 深度调研 / 数据分析 / 交付物)"
+  echo "  2) 安全渗透模式 (security — 沿用原版默认网安提示词与渗透工作流)"
+  echo "  提示：两种模式及完整默认提示词均已内置，安装后随时可在 /setup 或侧栏一键切换。"
+  while true; do
+    local choice norm
+    choice="$(ask '选择初始模式 (1=general, 2=security)' 2)"
+    norm="$(printf '%s' "$choice" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    case "$norm" in
+      1|general|g)
+        SELECTED_DEFAULT_MODE="general"
+        ok "已选择初始默认模式：general（通用工作模式）"
+        return 0 ;;
+      2|security|s|"")
+        SELECTED_DEFAULT_MODE="security"
+        ok "已选择初始默认模式：security（安全渗透模式 · 沿用原版默认网安提示词）"
+        return 0 ;;
+      *)
+        warn "无效输入：${choice}，请输入 1（general）或 2（security）" ;;
+    esac
+  done
+}
+
 DOCKER_CMD=(docker)
 select_docker_command(){
   if docker info >/dev/null 2>&1; then
@@ -78,10 +124,16 @@ install_docker(){
     local pw key
     pw="$(ask 'Postgres 密码（回车随机生成）' "$(rand)")"
     key="$(ask 'ANTHROPIC_API_KEY（可留空，后续在 UI 配）' '')"
+    select_default_mode
     sed -i.bak "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=${pw}|" .env
     sed -i.bak "s|^ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${key}|" .env
+    if grep -q '^ARTEX_DEFAULT_MODE=' .env; then
+      sed -i.bak "s|^ARTEX_DEFAULT_MODE=.*|ARTEX_DEFAULT_MODE=${SELECTED_DEFAULT_MODE}|" .env
+    else
+      printf '\nARTEX_DEFAULT_MODE=%s\n' "${SELECTED_DEFAULT_MODE}" >> .env
+    fi
     rm -f .env.bak
-    ok "已生成 .env（POSTGRES_PASSWORD 已设置）"
+    ok "已生成 .env（POSTGRES_PASSWORD 已设置，默认模式=${SELECTED_DEFAULT_MODE}）"
   else
     info "沿用已存在的 .env"
   fi
@@ -117,6 +169,8 @@ install_local(){
       DB_SSL="$(ask 'sslmode (disable/require)' disable)" ;;
   esac
 
+  select_default_mode
+
   # 生成 config.json
   cat > config.json <<JSON
 {
@@ -127,10 +181,11 @@ install_local(){
     "password": "${DB_PASS}",
     "dbname": "${DB_NAME}",
     "sslmode": "${DB_SSL}"
-  }
+  },
+  "default_task_mode": "${SELECTED_DEFAULT_MODE}"
 }
 JSON
-  ok "已生成 config.json"
+  ok "已生成 config.json（初始默认模式：${SELECTED_DEFAULT_MODE}）"
 
   # go 环境检查
   command -v go >/dev/null 2>&1 || die "未检测到 Go，请先安装 Go（>=1.26）：https://go.dev/dl/"

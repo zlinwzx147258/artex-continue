@@ -568,10 +568,19 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 			"id": p.ID, "name": p.Name, "model": p.Model, "is_default": p.IsDefault,
 		})
 	}
+	meta := agent.DescribeAgentPrompt(a.Key, a.Builtin, s.promptCodeTailOpts())
+	defTmpl, _ := agent.DefaultPromptForAgent(a.Key)
 	writeJSON(w, 200, map[string]any{
 		"agent": agentDTO(a), "prompt": cur, "variables": vars, "versions": vers,
 		"visibility":   map[string]any{"mcp": mcp, "skill": sk},
 		"llm_profiles": llmProfiles, // 可绑定的 LLM 配置候选
+
+		"mode":            meta.Mode,
+		"category":        meta.Category,
+		"has_default":     meta.HasDefault,
+		"default_prompt":  defTmpl,
+		"code_tail":       meta.CodeTailPreview,
+		"code_tail_notes": meta.CodeTailNotes,
 
 		"wrapup_prompt":            a.WrapupPrompt,                  // 已保存的收尾提示词(空=用内置默认)
 		"wrapup_default":           agent.WrapupDefault(a.Key),      // 内置默认(供占位/恢复默认)
@@ -616,7 +625,7 @@ func (s *Server) pgResetPrompt(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	tmpl, has := agent.BuiltinPromptSeeds()[a.Key]
+	tmpl, has := agent.DefaultPromptForAgent(a.Key)
 	if !has {
 		writeErr(w, 400, "该 agent 无内置默认提示词，无法恢复")
 		return
@@ -765,17 +774,49 @@ func (s *Server) pgPreviewPrompt(w http.ResponseWriter, r *http.Request) {
 		Template string            `json:"template"`
 		Sample   map[string]string `json:"sample"`
 	}
-	_ = decode(r, &body)
+	if err := decodeLimited(w, r, &body, maxPromptTemplateBodyBytes); err != nil && !errors.Is(err, io.EOF) {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeDecodeErr(w, err)
+			return
+		}
+	}
 	vars, _ := pg.PromptVars(a.ID)
 	if body.Template == "" {
 		body.Template, _ = pg.CurrentPrompt(a.ID)
 	}
+	codeTail := agent.CodeTailForAgent(a.Key, s.promptCodeTailOpts())
 	rendered, err := renderPrompt(body.Template, withGlobalVars(vars), body.Sample)
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"rendered": "", "error": err.Error()})
+		writeJSON(w, 200, map[string]any{
+			"rendered":        "",
+			"code_tail":       codeTail,
+			"full_preview":    "",
+			"referenced_vars": []string{},
+			"error":           err.Error(),
+		})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"rendered": rendered})
+	refs := []string{}
+	if parsed, parseErr := template.New("p").Parse(body.Template); parseErr == nil {
+		if fs := templateFields(parsed); len(fs) > 0 {
+			refs = fs
+		}
+	}
+	fullPreview := rendered
+	if codeTail != "" {
+		if fullPreview != "" {
+			fullPreview = rendered + "\n\n" + codeTail
+		} else {
+			fullPreview = codeTail
+		}
+	}
+	writeJSON(w, 200, map[string]any{
+		"rendered":        rendered,
+		"code_tail":       codeTail,
+		"full_preview":    fullPreview,
+		"referenced_vars": refs,
+	})
 }
 
 func (s *Server) pgGetAgentVisibility(w http.ResponseWriter, r *http.Request) {

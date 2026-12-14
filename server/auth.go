@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -227,7 +228,10 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"initialized": hash != ""})
+	writeJSON(w, 200, map[string]any{
+		"initialized":       hash != "",
+		"default_task_mode": s.m.DefaultTaskMode(),
+	})
 }
 
 // POST /api/auth/init — sets the password for the first time; rejected if already set.
@@ -246,7 +250,8 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Password string `json:"password"`
+		Password        string `json:"password"`
+		DefaultTaskMode string `json:"default_task_mode"`
 	}
 	if err := decodeLimited(w, r, &req, maxAuthBodyBytes); err != nil {
 		var mbe *http.MaxBytesError
@@ -265,6 +270,15 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, msg)
 		return
 	}
+	var requestedMode string
+	if rawMode := strings.TrimSpace(req.DefaultTaskMode); rawMode != "" {
+		normMode, err := pgdb.NormalizeTaskMode(rawMode)
+		if err != nil {
+			writeErr(w, 400, "默认任务模式 default_task_mode 无效（仅支持 security 或 general）")
+			return
+		}
+		requestedMode = normMode
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		writeErr(w, 500, "密码加密失败")
@@ -282,12 +296,22 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "密码已设置")
 		return
 	}
+	if requestedMode != "" {
+		if err := s.m.SetDefaultTaskMode(requestedMode); err != nil {
+			log.Printf("[auth] 初始化保存默认模式 %q 失败: %v", requestedMode, err)
+			writeStoreErrMsg(w, err, "保存默认模式失败")
+			return
+		}
+	}
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"token": tok})
+	writeJSON(w, 200, map[string]any{
+		"token":             tok,
+		"default_task_mode": s.m.DefaultTaskMode(),
+	})
 }
 
 // POST /api/auth/change-password — changes the admin password. Requires a valid

@@ -25,5 +25,8 @@
   "skill_dir": "/opt/artex/skills",
 
   "_comment_integrity": "进程完整性（Integrity Level）策略，仅 Windows 有效。优先级：环境变量 ARTEX_INTEGRITY > 本字段 > 默认。可选值：(1) \"current\"（或删除本字段）＝不改动进程完整性，仅做启动自检，低于 Medium 时告警；(2) \"medium\"＝若低于 Medium 则尝试提升，提升失败会醒目报错（提升需要 SeTcbPrivilege，非提权进程从 Low 提升通常失败，此时按修复命令处理文件标签并重启更可靠）；(3) \"low\"＝主动降到 Low，把 worker 的 shell 沙箱化——注意这会限制 worker 能力：无法写入 Medium 位置、无法对其它进程做写操作（内存读取/注入类工具会失败）、部分文件与注册表写入被 UAC 虚拟化重定向。填了非法值会报错并按 current 处理。非 Windows 平台该字段被接受但无操作（会打印一行说明）。",
-  "integrity": "current"
+  "integrity": "current",
+
+  "_comment_default_task_mode": "首次启动/未在界面保存设置前的初始默认工作模式。优先级：数据库设置（首次 /setup 或系统设置） > 环境变量 ARTEX_DEFAULT_MODE > 本字段 > 默认 \"security\"。可选值：\"general\"（通用工作模式，24h 自主研发/调研/数据分析）或 \"security\"（安全渗透模式，完整沿用原版默认网安提示词）；留空表示未指定（默认 security）。两种模式及完整默认提示词均已内置，启动后随时可在侧栏切换。",
+  "default_task_mode": ""
 }

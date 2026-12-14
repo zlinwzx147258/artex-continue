@@ -10,9 +10,9 @@
 [![Next.js](https://img.shields.io/badge/Next.js_16-React_19-black?logo=next.js)](web/package.json)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16+-336791?logo=postgresql&logoColor=white)](docker-compose.yml)
 [![Architecture](https://img.shields.io/badge/Mode-General_%2B_Security-10b981)](#三双模式架构artex-continue-的标志性进化)
-[![Code Audit](https://img.shields.io/badge/3--Layer_OCR_Audit-550%2F550_Prod_Files-8b5cf6)](#四工程加固与质量里程碑55-批次演进与全量三层审计)
+[![Code Audit](https://img.shields.io/badge/3--Layer_OCR_Audit-550%2F550_Prod_Files-8b5cf6)](#四工程加固与质量里程碑56-批次演进与全量三层审计)
 
-[**项目渊源**](#一项目渊源与开源延续) · [**核心架构哲学**](#二核心架构哲学为什么-artex-的设计领先于时代) · [**双模式架构**](#三双模式架构artex-continue-的标志性进化) · [**工程加固里程碑**](#四工程加固与质量里程碑55-批次演进与全量三层审计) · [**快速开始**](#五快速开始与部署指南) · [**界面预览**](#六界面预览) · [**目录与 API**](#七项目结构核心-api-与本地开发) · [**协议与致谢**](#八贡献指南开源协议与致谢)
+[**项目渊源**](#一项目渊源与开源延续) · [**核心架构哲学**](#二核心架构哲学为什么-artex-的设计领先于时代) · [**双模式架构**](#三双模式架构artex-continue-的标志性进化) · [**工程加固里程碑**](#四工程加固与质量里程碑56-批次演进与全量三层审计) · [**快速开始**](#五快速开始与部署指南) · [**界面预览**](#六界面预览) · [**目录与 API**](#七项目结构核心-api-与本地开发) · [**协议与致谢**](#八贡献指南开源协议与致谢)
 
 </div>
 
@@ -20,9 +20,9 @@
 
 > **English Summary**  
 > **ARTEX Continue (`artex-continue`)** is a community-maintained, deeply hardened open-source continuation of the archived **ARTEX** autonomous multi-agent system (Go single binary with `go:embed` Next.js 16 / React 19 UI + PostgreSQL + embedded `norma` runtime).  
-> While upstream ARTEX repositories and prebuilt Docker Hub / GitHub Release artifacts were archived and taken down, **`artex-continue`** makes the entire stack 100% buildable from source — including **first-class Zero-Docker Native Windows Deployment** (portable PostgreSQL + single embedded `artex.exe` binary) alongside Linux/macOS and Docker Compose — fixes **108 confirmed Critical/High defects** uncovered by a **100% (`550/550` production files) 3-layer code audit**, adds native **Multimodal Vision**, and introduces a signature **Dual-Mode Architecture**:
-> - **General Work Mode (`general`)**: A 24-hour autonomous execution platform for **Software Engineering, Deep Research, Data Analysis, Long-Horizon Operations, and Document Production**, featuring structured `task_deliverables` (`report`/`code`/`dataset`/`analysis`/`document`/`artifact`/`milestone`) linked directly to Exploration DAG `fact` proof nodes (`prove_goal`), 5 dedicated built-in agents, 4 domain workflow skills, unhijacked network access, and an 8-tab General Task Workspace.
-> - **Security Assessment Mode (`security`)**: 100% preserved & backward-compatible classic autonomous security research workflow with dual Asset + Exploration graphs, MITM traffic recording & evidence snapshots, automated `retester` verification, ScopeSentry sync, and a 10-tab Security Task Workspace.
+> While upstream ARTEX repositories and prebuilt Docker Hub / GitHub Release artifacts were archived and taken down, **`artex-continue`** makes the entire stack 100% buildable from source — including **first-class Zero-Docker Native Windows Deployment** (portable PostgreSQL + single embedded `artex.exe` binary) alongside Linux/macOS and Docker Compose — fixes **108 confirmed Critical/High defects** uncovered by a **100% (`550/550` production files) 3-layer code audit**, adds native **Multimodal Vision**, and introduces a signature **Dual-Mode Architecture** (with install-time & first-run `/setup` default mode selection plus a full **Dual-Mode Prompt Management Center** at `/system/prompts`):
+> - **General Work Mode (`general`)**: A 24-hour autonomous execution platform for **Software Engineering, Deep Research, Data Analysis, Long-Horizon Operations, and Document Production**, featuring structured `task_deliverables` (`report`/`code`/`dataset`/`analysis`/`document`/`artifact`/`milestone`) linked directly to Exploration DAG `fact` proof nodes (`prove_goal`), 5 dedicated built-in agents, 6 built-in scenario prompt templates, 4 domain workflow skills, unhijacked network access, and an 8-tab General Task Workspace.
+> - **Security Assessment Mode (`security`)**: 100% preserved & backward-compatible classic autonomous security research workflow (retaining all 8 original built-in security agent prompts intact with anytime version diff, rollback, and one-click restore, plus 5 defensive assessment templates) with dual Asset + Exploration graphs, MITM traffic recording & evidence snapshots, automated `retester` verification, ScopeSentry sync, and a 10-tab Security Task Workspace.
 
 ---
 
@@ -36,7 +36,7 @@
 
 1. **彻底摆脱失效上游依赖，100% 源码自包含构建**：将内嵌多智能体运行时引擎 [`norma`](https://github.com/Autumn-27/norma) 完整纳入仓库（`third_party/norma`），提供开箱即用的 **Windows 原生免 Docker 一键部署套件（`scripts/windows/*.ps1` + 绿色版 PostgreSQL + `artex.exe` 单二进制）**、`Dockerfile.source` 多阶段本地源码构建与 `build.sh` 跨平台打包，不再依赖任何已下架的第三方预编译镜像。
 2. **从单一垂直工具进化为「通用工作 + 安全研究」双模式 24h 自主平台**：在 **100% 兼容并完整保留**原有安全渗透模式全部能力的基础上，将这套长周期多智能体调度引擎推广至日常高频生产力场景——推出一等公民的 **通用工作模式（`general`）**，覆盖端到端软件研发、多源深度调研、可复现数据分析、长周期运维巡检与结构化报告生产。
-3. **工业级可靠性与安全加固**：在 `v0.3.15` 基线之上历经 **55 个批次的工程迭代**与覆盖全仓 **550/550 生产源码文件（100%）的三层深度代码审计**，系统性修复了崩溃恢复、上下文压缩、多供应商熔断故障转移、多模态视觉连续对话、SSRF/路径穿越防护以及前端并发竞态等百余项深水区缺陷。
+3. **工业级可靠性与安全加固**：在 `v0.3.15` 基线之上历经 **56 个批次的工程迭代**与覆盖全仓 **550/550 生产源码文件（100%）的三层深度代码审计**，系统性修复了崩溃恢复、上下文压缩、多供应商熔断故障转移、多模态视觉连续对话、SSRF/路径穿越防护以及前端并发竞态等百余项深水区缺陷。
 
 > **开源致谢与谱系声明**：本项目严格遵循 **GNU Affero General Public License v3.0 (AGPL-3.0)** 开源协议，完整保留并致敬原作者 [@Autumn-27](https://github.com/Autumn-27) 对 ARTEX 与 `norma` 引擎的原创贡献、社区源码备份仓库（`mhtsec/ARTEX` / `Glasden/ARTEX`）、前端管理台模板基础（Mohammed Arham Khan, MIT License）、审批详情卡片交互参考（[AegisHook `CallDetail.vue`](https://github.com/RuoJi6/AegisHook/blob/main/web/src/components/CallDetail.vue)）、资产同步生态（[ScopeSentry](https://github.com/Autumn-27/ScopeSentry)）及架构设计参考（[Cairn](https://github.com/oritera/Cairn)）。
 
@@ -147,14 +147,15 @@ flowchart LR
 
 ## 三、双模式架构：`artex-continue` 的标志性进化
 
-`artex-continue` 在侧边栏顶部内置了**一键工作模式切换器（通用工作 / 安全渗透）**，切换动作自动同步至系统默认配置（`default_task_mode`），同时支持在创建单个任务时按需指定 `mode`（`"general"` 或 `"security"`）。两种模式共享同一套高可靠 24h 调度内核，但在领域模型、内置 Agent、工具链网络姿态与工作台界面上深度定制、互不干扰：
+`artex-continue` 支持在**安装部署阶段**（`install-win.ps1 -DefaultMode` / `install.sh` / `ARTEX_DEFAULT_MODE` / `config.json`）与**首次启动 `/setup` 初始化页**选定初始默认工作模式，并在侧边栏顶部内置**一键工作模式切换器（通用工作 / 安全渗透）**（实时同步更新系统 `default_task_mode`），同时支持在创建单个任务时按需指定 `mode`（`"general"` 或 `"security"`）以及在 **双模式提示词管理中心（`/system/prompts`）** 中分层治理全套提示词与场景模板。两种模式共享同一套高可靠 24h 调度内核，但在领域模型、内置角色提示词、工具链网络姿态与工作台界面上深度定制、互不干扰：
 
 ### 双模式全景对比
 
 | 维度 | 通用工作模式 (`general`) | 安全渗透模式 (`security`) |
 | :--- | :--- | :--- |
 | **核心定位** | **24h 通用自主生产力平台**：软件研发、深度调研、数据分析、长周期运维与技术文档交付 | **经典自主安全研究与渗透评估系统**：100% 保留上游核心能力并深度加固向后兼容 |
-| **内置专属 Agent** | 5 个：`general_goals` · `general_planner` · `general_worker` · `general_mainagent` · `general_assistant` | 5 个：`goals` · `planner` · `worker` · `mainagent` · `retester`（独立漏洞复测） |
+| **内置专属角色** | **5 个**：`general_goals` · `general_planner` · `general_worker` · `general_mainagent` · `general_assistant` | **8 个原版角色**：`goals` · `planner` · `worker` · `mainagent` · `auto` · `pentest` · `reporter` · `retester` |
+| **提示词与场景模板** | **5 套通用角色提示词 + 6 套场景模板**（研发工程 / 深度调研 / 数据分析 / 持续巡检 / 排障调试 / 技术文档） | **100% 保留改造前原始默认网安提示词 + 5 套防御审计模板**（随时版本 Diff、回滚与一键恢复原版默认） |
 | **内置领域 Skills** | `deep-research` · `software-engineering` · `data-analysis` · `long-horizon-ops` | `api-recon` · `playwright-cli` · `scopesentry`（均可按 Agent 自由组合） |
 | **核心成果数据模型** | **`task_deliverables` 交付物表**（7 种类型 × 4 态生命周期）+ 任务专属工作区文件 | **全局企业资产图谱（`assets`）+ 漏洞发现库（`findings`）+ 独立流量证据快照** |
 | **里程碑验收机制** | `record_deliverable` 自动同步创建关联 `KindFact` 节点（`node_id`），由规划者核验真实落盘产物后调用 `prove_goal` 盖章 | 基于实证漏洞 `finding` 或确凿探测事实 `fact` 调用 `prove_goal` 验收攻击面目标 |
@@ -183,7 +184,7 @@ flowchart LR
   每条交付物拥有明确的生命周期状态（`draft` 草稿 → `final` 已完成 → `verified` 已核验 → `archived` 已归档）及防路径穿越校验的任务内相对路径 `artifact_path`（严格限定于 `tasks/<task_id>/` 工作区内），并在探索图谱上**原子生成关联的 `KindFact` 证据节点（`node_id`）**。总规划者必须核实文件真实存在且满足量化标准后，方可引用该 `node_id` 执行 `prove_goal` 验收里程碑。
 
 - **5 大内置通用 Agent 协同编排 + 4 大内置专业工作流 Skills**  
-  - **5 大内置 Agent**：`general_goals`（先提取 `allow`/`deny` 操作红线，再拆解可独立核验的最终里程碑）、`general_planner`（遵守「防停摆硬底线 + 并行职责边界 + `TodoWrite` 串行阶段编排」的总控架构师）、`general_worker`（拥有完整研发与检索工具链的专职执行者）、`general_mainagent`（人在环路主控协作官）、以及 `/chat` 页面开箱即用的 `general_assistant`（全能自主助手）。所有内置提示词均支持在「系统 → Agent」中在线审阅与自定义覆盖。
+  - **5 大内置 Agent**：`general_goals`（先提取 `allow`/`deny` 操作红线，再拆解可独立核验的最终里程碑）、`general_planner`（遵守「防停摆硬底线 + 并行职责边界 + `TodoWrite` 串行阶段编排」的总控架构师）、`general_worker`（拥有完整研发与检索工具链的专职执行者）、`general_mainagent`（人在环路主控协作官）、以及 `/chat` 页面开箱即用的 `general_assistant`（全能自主助手）。所有内置提示词均支持在 **「系统 → 提示词管理」（`/system/prompts`）** 与「系统 → Agent」中在线审阅、版本对比与自定义覆盖。
   - **4 大内置标准工作流 Skills**（默认自动绑定至通用 Agent）：
     1. `software-engineering`：代码库勘察 → 最小侵入式 `Edit`/`MultiEdit` 实现 → 真实编译/静态检查/单测 `exit code 0` 门禁 → 变更汇总与 `code` 交付物登记。
     2. `deep-research`：调研问题矩阵 → 多源一手文献/官方文档/源码抓取落盘 → 时效标注与冲突交叉核验 → 带完整出处的执行摘要级 `report` 交付。
@@ -205,13 +206,32 @@ flowchart LR
 
 ---
 
-## 四、工程加固与质量里程碑：55 批次演进与全量三层审计
+### 3. 双模式提示词管理中心（`/system/prompts`）
 
-相比已归档的 `v0.3.15` 上游基线，`artex-continue` 经历了 **55 个完整批次的持续架构演进与工程排雷**，涵盖初始基线致命漏洞清零、`T1–T6` 六大类性能治理、原生多模态视觉与像素炸弹防御、24h 崩溃自愈与数据库停机溢出重放、第 54 批（`R400` / `F402+`）覆盖全仓 **`550 / 550` 生产源码文件（100.0%）** 的三层深度代码审计与 **108 项确认缺陷闭环修复**，直至第 55 批（`F403`）双模式架构与 `v0.4.0` 跨平台开源发行加固（版本演进摘要同步见 [`CHANGELOG.md`](CHANGELOG.md)）。
+为解决多智能体系统提示词散落代码黑盒、二次定制难以追踪与原版安全基线易被覆盖的痛点，`artex-continue` 在 **「系统 → 提示词管理」（`/system/prompts`）** 提供了面向双模式的一站式提示词治理工作台：
+
+- **双模式分层纳管与 100% 原版网安提示词无损保留**
+  - **通用工作模式（`general`）**：集中管理 **5 个内置通用角色**（编排核心 `general_goals` / `general_planner` / `general_worker` / `general_mainagent` + 对话助手 `general_assistant`）与 **6 套通用场景模板**（端到端软件研发与测试交付、深度技术与竞品调研报告、可复现数据分析与建模、24h 持续巡检与变更跟踪、复杂 Bug 根因排障与回归防护、高质量技术方案与接口文档）。
+  - **安全渗透模式（`security`）**：集中管理 **8 个原版安全角色**（编排核心 `goals` / `planner` / `worker` / `mainagent`、对话与自动化 `auto` / `pentest` / `reporter` / `retester`）与 **5 套防御审计与授权评估模板**（授权 Web 应用安全评估、API 权限与业务逻辑审计、源码白盒安全审计、授权暴露面与资产梳理、安全修复复测与闭环验证）。**100% 原样保留双模式改造前的全部原始默认网安提示词**，所有内置默认种子只读固化在二进制内，支持随时与当前草稿或任意历史版本对比、按版本号无损回滚，以及**一键恢复原版默认**（自动生成新版本记录，历史定制零丢失）；用户新建的自定义共享角色（`shared`）在两种模式视图下均可协同管理。
+- **角色系统提示词深度编辑器（光标插入变量 + 实时预览与只读代码尾段 + 任意双版本 Diff）**
+  - **光标级变量胶囊（Cursor-Insert Variable Chips）**：自动聚合当前角色专属模板变量与全局变量，点击胶囊即在编辑器光标处精准插入 `{{.VarName}}` 占位符，保存前经服务端 Go `text/template` 语法与变量白名单强校验。
+  - **实时渲染预览 + 只读代码固定尾段（Read-Only Code-Owned Tail）**：支持填入自定义样例变量值实时预览渲染结果，并独立高亮展示运行时由代码硬编码追加的**只读固定尾段**（如任务/子任务目录落盘规约、图片与附件感知规约、开启流量录制时的流量工具段），让「数据库可编辑正文 + 运行时代码固定注入段 = 最终完整 System Prompt」一目了然。
+  - **任意两版本 Unified / Side-by-Side Diff 与一键回滚**：可在「当前未保存草稿」「原版/内置默认」与任意历史版本之间自由组合左右基准，一键切换**统一视图（Unified）**或**左右分栏（Side-by-Side）**逐行对比差异，并支持一键回滚至任意历史版本（`POST /api/agents/{key}/prompt/rollback`）。
+- **收尾结算与安全裁判提示词专页（Wrap-Up & Guardrail LLM Judge）**
+  - 统一编辑各角色的**单轮步数/时长耗尽收尾提示词（Per-Run Wrap-Up）**与最大收尾轮数；对 `worker` / `planner` / `general_worker` / `general_planner` 开放**任务级总超时收尾提示词（Task-Timeout Wrap-Up）**及轮数配置；同时集中纳管拦截门禁的**安全兜底裁判模型提示词（LLM Judge）**，全部支持与内置默认词弹窗 Diff 及一键重置恢复默认（`POST /api/prompts/judge/reset`）。
+- **双模式场景提示词模板库与 JSON 提示词包导入/导出（`dry_run` 预检）**
+  - **场景提示词模板库（Scenario Prompt Library）**：支持按模式、分类、标签与全文关键词过滤，支持新建、编辑、一键克隆复制（`duplicate`）及内置模板恢复默认（`reset`，内置模板受防误删保护）；每张模板卡片支持一键 **「应用到新任务」**（自动携带对应工作模式、任务描述与推荐验收目标 `goal_hint` 拉起新建任务弹窗）或 **「应用到对话」**（跳转 `/chat` 自动匹配当前模式推荐助手并预填提示词）。
+  - **JSON 提示词包导出与预检导入（Prompt Pack Export / Import）**：支持按 `general`、`security` 或 `all` 一键导出标准 JSON 提示词包（`schema_version: 1`，涵盖角色系统提示词、收尾配置、安全裁判词与场景模板）；导入支持文件上传或粘贴 JSON，内置 **`dry_run` 零写入变更预检表**（逐项提示将新建 / 将更新 / 将跳过 / 无变更 / 校验错误）与 `skip` / `overwrite` / `rename` 三种冲突策略。
+
+---
+
+## 四、工程加固与质量里程碑：56 批次演进与全量三层审计
+
+相比已归档的 `v0.3.15` 上游基线，`artex-continue` 经历了 **56 个完整批次的持续架构演进与工程排雷**，涵盖初始基线致命漏洞清零、`T1–T6` 六大类性能治理、原生多模态视觉与像素炸弹防御、24h 崩溃自愈与数据库停机溢出重放、第 54 批（`R400` / `F402+`）覆盖全仓 **`550 / 550` 生产源码文件（100.0%）** 的三层深度代码审计与 **108 项确认缺陷闭环修复**、第 55 批（`F403`）双模式架构与 `v0.4.0` 跨平台开源发行加固，以及第 56 批（`F404`）双模式提示词管理中心与安装/初始化默认模式选择（版本演进摘要同步见 [`CHANGELOG.md`](CHANGELOG.md)）。
 
 ### 1. 里程碑演进与全量三层审计总览
 
-#### 演进阶段里程碑（`v0.3.15` 基线 → `v0.4.0` 双模式发行版）
+#### 演进阶段里程碑（`v0.3.15` 基线 → `v0.4.0+` 双模式持续演进）
 
 | 演进阶段 | 覆盖范围 | 核心交付与质量里程碑 | 独立核验结果 |
 | :--- | :--- | :--- | :--- |
@@ -221,6 +241,7 @@ flowchart LR
 | **视觉闭环、压缩自愈与会话防丢** | Batch 31 – Batch 53 | 多模态视觉生产 HTTP 端到端闭环验证 + 24h 能力自愈 + 静默丢图清零、内容安全审核 `400` 合取判据防压缩永久卡死、压缩单调触发自清除退避、`transcript` 坏行容错 + 落盘 `fsync` + 双向悬空工具调用清理 + 尾段救回 | 损坏 JSONL 会话历史丢失率 **`55% → 0.03%`**；`cleanResumed` 保护压缩边界标记防历史重发 |
 | **R400 全量三层代码审计与闭环修复** | Batch 54（`F402+`） | 无外部 LLM 依赖的本地确定性三层（单文件 / 跨模块 / 系统交互）深度审计，覆盖全仓 **`550 / 550` 生产源码文件（100.0%）**；`307` 条原始发现中 `124` 项高优先级条目经两轮独立逐行交叉复核：**`108` 项确认修复、`16` 项透明降级/延后、`0` 误报**（并顺带修复 `8` 项伴随缺陷） | 新增 **`24` 份 `f402_*_test.go`** 回归套件；`19/19` 根 Go 包 + `22/22` 非 NOA `norma` 包 + Web `tsc`/单测全绿 |
 | **双模式平台与 `v0.4.0` 发行加固** | Batch 55（`F403`）+ 发行加固 | `security` 安全模式 **100% 零回归** + 全栈 `general` 通用工作模式（`task_deliverables`、5 个内置通用 Agent、4 个领域 Skills、8 页签工作台）；修复 Windows CRLF 正则、`vision-e2e.yml` CI 语法、`build.sh` 打包与新鲜度闸门 + Windows 原生免 Docker 套件 | `32/32` 静态页面导出 + 5 平台 `CGO_ENABLED=0 -tags embedui` 发行包 + `SHA256SUMS` + GHCR 镜像 Actions 全绿 |
+| **双模式提示词管理与默认模式选择** | Batch 56（`F404`） | 全新 `/system/prompts` 双模式提示词管理中心（5 通用 + 8 原版安全角色、100% 原版网安默认词保护与回滚/恢复、只读代码尾段透明预览、双版本 Diff、收尾与裁判词专页、11 套内置场景模板库、JSON 提示词包导出与 `dry_run` 导入）+ 全安装链路与首次 `/setup` 默认模式选择 | `19/19` 根 Go 包（含 `TestF404*` / `TestF132*` 24 触发器）+ `33/33` 静态页面导出 + 单二进制 `embedui` 冒烟 + PS 5.1 AST / `bash -n` 全绿 |
 
 #### R400（Batch 54）全仓三层代码审计覆盖率与独立交叉核验矩阵
 
@@ -241,7 +262,7 @@ flowchart LR
 | **2. 24h 韧性与崩溃自愈** | `706.6s` LLM 连接黑洞；PG 停机触发 `7,619 行/小时` 重试风暴与快照丢弃；双实例抢跑破坏运行态；JSONL 断电撕裂写导致主 Agent 失忆 | 三层流式看门狗（首字 `180s` / 空闲 `120s` / 可选总墙钟）；`dbGate` + 原子 `db/spool` 先重放后唤醒；`net.Listen` 先预绑定再恢复 DB + 退出码 `74`/`75`；`transcript` 强制 `fsync` + 坏行容错跳过 + 双向 `cleanResumed` + 尾段救回 | 会话损坏历史丢失率 **`55% → 0.03%`**；真实停机 `spool dropped = 0`；**`39/39`** 后台 goroutine panic 屏障 |
 | **3. 性能与高并发治理** | 启动期 DDL 无条件持 `AccessExclusiveLock` 阻塞；高频全表扫描与 N+1；全局锁内同步做重 I/O 与全文哈希；热路径缓存穿透与正则开销；`18` 个 per-task map 泄漏 | `db/schema.sql` 全量目录守卫与 `pg_try_advisory_lock` 非阻塞轮询；单事务批量资产 Upsert、sargable 改写、元组水位游标、锁外化分片 I/O、脱敏廉价字节前置门控、`NodesLite` 投影瘦身 | 启动期 AEL 关系数 **`21 → 0`**；批量资产 **`115×–575×`**；脱敏门控 **`18.9×–59.5×`**；`intercept.Match` **`20 → 1 alloc/op`**；`MetGoalsSince` **`109×`** |
 | **4. 原生多模态视觉** | 上游 `norma` 无图像块支持；高压缩比像素解压炸弹（`0.87 MiB` PNG 解码需 `3.4 GiB`）；工具调用后 Turn 2+ 静默丢图；OpenAI 并行工具消息被插图拆断报 `HTTP 400` | 自建中性 `BlockImage` 贯通 Anthropic / OpenAI Chat / OpenAI Responses 三适配器；四道单图 + 多图总量预算闸门（`5 MiB / 64 MP / 16384 px / 20 张 / 16 MiB / 256 MP`）；回扫最近含附件路径的 `RoleUser` 挂载图片；并行 `tool` 响应连续输出后再附合成图消息；24h 视觉能力自愈 | `40 MiB` 超大图峰值内存分配 **`40.02 MiB → 0.05 MiB`**；三适配器序列化与真实 HTTP 视觉端到端闭环验收通过 |
-| **5. 前端竞态与状态清零** | 资产翻页依赖死锁回第 1 页；改密输错 `401` 误踢下线；SSE 断线误探免鉴权 `/api/health`；`A→B→A` 快速切任务串台覆写；UTF-8/UTF-16 偏移错位清空非 ASCII 报文 | 闭环修复 R400 确认的 **31 项**前端高危/致命缺陷（含全部 10 项早期加固回归）；单调请求序号 `ref` + `taskIDRef` 守卫 + 可见性感知轮询 + 字体按需 `preload` + 逐段 `encodeURIComponent` | `tsc --noEmit` 0 错误、`biome` 0 错误、`7/7` 前端单测通过、`32/32` 静态页面构建通过 |
+| **5. 前端竞态与状态清零** | 资产翻页依赖死锁回第 1 页；改密输错 `401` 误踢下线；SSE 断线误探免鉴权 `/api/health`；`A→B→A` 快速切任务串台覆写；UTF-8/UTF-16 偏移错位清空非 ASCII 报文 | 闭环修复 R400 确认的 **31 项**前端高危/致命缺陷（含全部 10 项早期加固回归）；单调请求序号 `ref` + `taskIDRef` 守卫 + 可见性感知轮询 + 字体按需 `preload` + 逐段 `encodeURIComponent` | `tsc --noEmit` 0 错误、`biome` 0 错误、`7/7` 前端单测通过、`33/33` 静态页面构建通过 |
 | **6. CI 与跨平台原生打包** | Linux/macOS 缺构建标签编译失败；Windows CRLF 行尾致正则单测假红；GitHub Actions job 级 `runner.temp` 解析失败；陈旧前端产物混入 `go:embed` 单二进制 | 补齐 `//go:build windows`、正则 `\r?$` 兼容、`vision-e2e.yml` 改用 `$RUNNER_TEMP`、`build.sh` 前端新鲜度闸门 + `copy_mismatch` 防呆与 5 平台打包（含 Windows 原生免 Docker 脚本套件与 `LICENSE`/`NOTICE`） | `19/19` 根 Go 包 + `22/22` 非 NOA `norma` 包 + 5 平台 Release zip + `SHA256SUMS` + 多架构 GHCR 镜像全绿 |
 
 > **实测数据诚实声明**：本节仅披露经独立环境可复现验证的区间与结构性指标（如批量资产写入 `115×–575×` 区间、脱敏前置门控同运行内 `18.9×–59.5×` 区间、受损会话录历史丢失率 `55% → 0.03%`、R400 审计 `550/550` 生产文件覆盖与 `108` 项确认修复、`0%` 误报率），严格剔除一切受测试夹具伪影影响或不可复现的历史单点倍率。
@@ -250,13 +271,13 @@ flowchart LR
 
 ### 3. 全量历史缺陷与修复档案（点击展开完整明细）
 
-为保持项目主页清爽易读，同时提供**零省略、可逐条溯源到源码文件**的工程透明度，以下 7 个折叠档案完整收录了自 `v0.3.15` 基线以来的**全部 55 个演进批次**、**初始 8 项致命漏洞与 T1–T6 性能治理**、**R400 三层代码审计确认的全部 108 项高危/严重缺陷（及 8 项伴随修复与 24 份回归测试套件）**，以及 **16 项降级/延后项的透明披露与十大防回归工程铁律**：
+为保持项目主页清爽易读，同时提供**零省略、可逐条溯源到源码文件**的工程透明度，以下 7 个折叠档案完整收录了自 `v0.3.15` 基线以来的**全部 56 个演进批次**、**初始 8 项致命漏洞与 T1–T6 性能治理**、**R400 三层代码审计确认的全部 108 项高危/严重缺陷（及 8 项伴随修复与 24 份回归测试套件）**，以及 **16 项降级/延后项的透明披露与十大防回归工程铁律**：
 
-<details><summary>📜 展开查看：55 批次完整演进与修复编年史（Batch 1 – Batch 55）</summary>
+<details><summary>📜 展开查看：56 批次完整演进与修复编年史（Batch 1 – Batch 56）</summary>
 
-> 完整覆盖自上游 `v0.3.15` 归档基线至 `v0.4.0` 双模式发行版的 **全部 55 个工程批次**（无任何批次跳号或省略），以及 Batch 55 双模式四切片交付与发行前最终加固明细。
+> 完整覆盖自上游 `v0.3.15` 归档基线以来的 **全部 56 个工程批次**（无任何批次跳号或省略），包含 Batch 55 双模式四切片交付、`v0.4.0` 发行前最终加固以及 Batch 56 双模式提示词管理中心与默认模式选择明细。
 
-#### 1.1 Batch 1 – Batch 55 逐批演进与修复总表
+#### 1.1 Batch 1 – Batch 56 逐批演进与修复总表
 
 | 批次 | 涉及模块 / 领域 | 核心问题与根因 | 具体修复与验证 |
 | :--- | :--- | :--- | :--- |
@@ -315,6 +336,7 @@ flowchart LR
 | **Batch 53** | `third_party/norma/agentcore` & `transcript` + `agent` | 交叉审查发现 Batch 52 两项回归：合并相邻 `user` 时误把 `compact_boundary(user) + summary(user)` 合成单条，破坏 `llm.IsBoundaryMarker`（要求 `len(Content)==1`）导致压缩前原始历史被重新发给模型；`sync` 失败每次仍打日志形成风暴；以及终态摘要重复提示文本 | 合并相邻同角色消息时严格保护压缩边界标记不被合并；引入独立 `syncWarned` 抑制重复刷屏；移除终态摘要中的重复提示文本 |
 | **Batch 54** | **全仓三层 OCR 深度审计（`R400` / `F402+`）** | 对全仓 **`550 / 550` 生产源码文件（100.0%）** 执行三层（单文件 / 跨模块 / 系统交互）深度审计，`307` 条原始发现中 `124` 项高优先级条目经两轮独立逐行交叉复核，确认 **`108` 项真实缺陷（`14C / 93H / 1M`，0 误报）** + `16` 项透明降级/延后 | 闭环修复全部 **108 项确认缺陷**（及 `B-55`/`AX-13`/`AX-14`/`NC-09`/`W-05`/`W-17`/`W-26`/`W-65` 等 8 项伴随缺陷）：覆盖已存 Key/代理/重定向防外泄、聊天附件防穿越、`AssetGate`/Scope 绕过、启动预绑定、Docker `jwt.key` `EISDIR`、归档/Evidence/Traffic/MCP/Spool/DB 并发与 24h 韧性、熔断器与压缩空转、Turn 2+ 识图与 OpenAI 400、以及全部 31 项 Web 前端竞态与回归；新增 **`24` 份 `f402_*_test.go`** |
 | **Batch 55** | **双模式 24h 自主工作平台（`F403`）+ `v0.4.0` 发行加固** | 传统 ARTEX 强耦合安全渗透假设（提示词、资产门禁误拦 `.edu`/`.gov`、MITM 代理劫持、以 `findings=0` 误判非渗透长周期任务停滞）；同时开源发行前需补齐跨平台测试、CI 与 Windows 原生免 Docker 体验 | 四切片并行交付双模式架构：`security` 模式 **100% 零回归**，`general` 通用模式新增 `tasks.mode`、`task_deliverables`（7 类型 × 4 态 + 镜像 `KindFact` 驱动 `prove_goal`）、5 个内置通用 Agent、4 个领域 Skills、6 条交付物 REST API、`GeneralMarkdown` 报告、`stall.ObserveGeneral`、侧栏一键切换与 8 页签工作台；叠加 `v0.4.0` 发行加固，5 平台 Release zip + `SHA256SUMS` + GHCR 镜像全绿 |
+| **Batch 56** | **双模式提示词管理中心（`/system/prompts`）与安装/初始化默认模式选择（`F404`）** | 双模式系统提示词、收尾词、安全裁判词与常用场景模板缺乏统一按模式分层治理工作台，运行时代码追加尾段不可见，且安装期与首次 `/setup` 缺少直观的默认工作模式预设与选择入口 | 新增 F131/F132 无锁幂等 `prompt_templates` 表（幂等预置 6 套 `general` + 5 套 `security` 场景模板）、`agent/prompt_mgmt.go`（13 个预置角色默认种子 100% 原样保留 + `CodeTailForAgent` 只读尾段透明导出）、`server/prompt_mgmt.go` 12 条提示词治理与 JSON 提示词包导出/`dry_run` 导入 API、前端 `/system/prompts` 三页签工作台（变量光标插入、实时预览、任意双版本 Unified/分栏 Diff、版本回滚、一键应用到任务/对话）；打通 `install-win.ps1 -DefaultMode`、`install.sh`、`ARTEX_DEFAULT_MODE`、`config.json` 与 `/setup` 双卡片默认模式选择；`19/19` Go 包 + `33/33` 静态路由全绿 |
 
 #### 1.2 Batch 55（`F403`）双模式架构四切片交付摘要
 
@@ -592,7 +614,7 @@ Batch 54 为上述全部后端、数据库、服务组件、Agent 与内嵌 `nor
 | 15 | **`W-17`** | `web/src/app/(main)/tasks/page.tsx` | 删除/置顶弹窗失败在弹出错误 Toast 后二次 rethrow 产生控制台未捕获拒绝（不影响业务状态与数据） | **降级为 Medium 并已在 Batch 54 完整修复**：已在三处弹窗回调安全收敛已提示异常 |
 | 16 | **`W-26`** | `web/src/app/(main)/function/traffic/page.tsx` | 按筛选条件或多选删除流量失败时未弹错误 Toast 且缺按钮防重入（不影响证据库完整性） | **降级为 Medium 并已在 Batch 54 完整修复**：已补齐全部删除模式的错误 Toast、防重入锁与弹窗锁定 |
 
-#### 7.2 工程防回归十大铁律（经 55 批次演进与 R400 审计固化）
+#### 7.2 工程防回归十大铁律（经 56 批次演进与 R400 审计固化）
 
 1. **绝不“修掉”有意设计的安全护栏（F268 铁律）**：任何看似严格或受限的分支（例如单成员任务 LLM 配置链仅在 `activeID == nil` 时才允许从全局健康池只读借用）在修改前必须核查既有 `f*_test.go` 回归测试与设计契约，严禁将安全隔离防线误判为缺陷拆除。
 2. **启动期 DDL 零表级独占锁原则（F131 / F132 铁律）**：`db/schema.sql` 中的所有 `ALTER TABLE`、`CREATE TRIGGER`、`ADD CONSTRAINT` 与 `SET DEFAULT` 必须包裹系统目录存在性/差异性守卫，确保服务重启与平滑升级对在线业务保持 **`0` 个不必要 `AccessExclusiveLock`**。
@@ -633,12 +655,13 @@ cd artex-continue
 
 # Step 2) 一键初始化数据库、生成 config.json 并编译内嵌前端的 artex.exe 单二进制
 # （自动执行 initdb UTF-8 / scram-sha-256 初始化 .\pgdata、仅绑定 127.0.0.1、生成 24 位强随机密码、
-#   创建 artex 库、写入无 BOM UTF-8 config.json、构建静态前端并编译校验 artex.exe）
+#   交互式引导选择初始默认工作模式 general 或 security、创建 artex 库、写入无 BOM UTF-8 config.json 并编译校验 artex.exe；
+#   非交互无人值守部署可显式传 -DefaultMode general 或 -DefaultMode security，或预设环境变量 $env:ARTEX_DEFAULT_MODE）
 .\scripts\windows\install-win.ps1
 
 # Step 3) 一键拉起绿色 PostgreSQL 并通过 start.bat 守护启动 ARTEX
 .\scripts\windows\start-win.ps1
-# 打开浏览器访问 http://localhost:8787（首次进入自动跳转 /setup 初始化管理员密码）
+# 打开浏览器访问 http://localhost:8787（首次进入自动跳转 /setup 初始化管理员密码并确认默认工作模式）
 # 注：若 PostgreSQL 已在后台运行，日常也可直接运行根目录 .\start.bat
 
 # Step 4) 安全优雅停机
@@ -650,7 +673,7 @@ cd artex-continue
 
 | 脚本 | 支持参数与默认值 | 核心行为说明 |
 | :--- | :--- | :--- |
-| [`scripts/windows/install-win.ps1`](scripts/windows/install-win.ps1) | `-PgBinDir ''` · `-PgDataDir '.\pgdata'` · `-PgPort 5432` · `-DbHost '127.0.0.1'` · `-DbName 'artex'` · `-DbUser 'artex'` · `-DbPassword ''` · `-Addr ':8787'` · `-Proxy '127.0.0.1:8788'` · `-SkipBuild` · `-ForceConfig` | 按显式 `-PgBinDir` → `.\pgsql\bin` → `..\pgsql\bin` → `PATH` → `C:\Program Files\PostgreSQL\*\bin` 自动探测 PG；支持绿色 PG 自动 `initdb` 建库或连接已有 PG；默认保留已有 `config.json`（覆盖需显式传 `-ForceConfig`） |
+| [`scripts/windows/install-win.ps1`](scripts/windows/install-win.ps1) | `-PgBinDir ''` · `-PgDataDir '.\pgdata'` · `-PgPort 5432` · `-DbHost '127.0.0.1'` · `-DbName 'artex'` · `-DbUser 'artex'` · `-DbPassword ''` · `-Addr ':8787'` · `-Proxy '127.0.0.1:8788'` · `-DefaultMode ''` (`general` \| `security`) · `-SkipBuild` · `-ForceConfig` | 按显式 `-PgBinDir` → `.\pgsql\bin` → `..\pgsql\bin` → `PATH` → `C:\Program Files\PostgreSQL\*\bin` 自动探测 PG；支持绿色 PG 自动 `initdb` 建库或连接已有 PG；生成 `config.json` 时支持 `-DefaultMode`、`ARTEX_DEFAULT_MODE` 或交互式选择初始默认模式（两种模式及原版安全提示词均 100% 内置保留）；默认保留已有 `config.json`（覆盖需显式传 `-ForceConfig`） |
 | [`scripts/windows/start-win.ps1`](scripts/windows/start-win.ps1) | `-Addr ':8787'` · `-Proxy '127.0.0.1:8788'` · `-PgBinDir ''` · `-PgDataDir '.\pgdata'` · `-PgPort 5432` · `-NoStartDb` · `-NoGuardian` | 若 `.\pgdata\PG_VERSION` 存在且端口未监听则自动启动绿色 PG 并等待 `pg_isready`；自动清理旧 `data\.stop` 停机标记；默认经 `start.bat` 守护启动（传 `-NoGuardian` 则前台直跑 `artex.exe`；传 `-Proxy ""` 禁用录制代理） |
 | [`scripts/windows/stop-win.ps1`](scripts/windows/stop-win.ps1) / [`stop.bat`](stop.bat) | `-StopDb` · `-PgBinDir ''` · `-PgDataDir '.\pgdata'` · `-PgPort 5432` | 先写入 `data\.stop` 阻断守护循环，再按 `ExecutablePath` 精确匹配并优雅终止**仅属于当前仓库目录**的 `artex.exe`（绝不误杀同机其他实例）；加 `-StopDb` 时同步执行 `pg_ctl.exe stop -m fast -w` 停库 |
 | [`start.bat`](start.bat) | 默认透传 `-addr :8787 -proxy 127.0.0.1:8788`（禁用代理传 `-proxy=`） | Windows 进程守护启动器：内置端口占用预检提示、退出码协议（`0` 正常停机 / `75` 立即重启换装 / `74` 启动错误不盲目重启 / 其余崩溃 `1s→60s` 指数退避自愈）、`data\.stop` 停机开关与 `artex.exe.new` 热替换 |
@@ -693,7 +716,7 @@ cd artex-continue
 ./install.sh
 ```
 
-脚本将引导你选择 **① Docker 安装（本地源码构建）** 或 **② 本地编译运行**（可选连接已有 PostgreSQL 或用 Docker 拉起 Postgres，自动生成 `config.json` 并编译内嵌前端的单二进制）。
+脚本将引导你选择 **① Docker 安装（本地源码构建）** 或 **② 本地编译运行**（可选连接已有 PostgreSQL 或用 Docker 拉起 Postgres），并交互式选择初始默认工作模式（`1=general` 通用工作模式 / `2=security` 安全渗透模式；非交互环境可通过 `ARTEX_DEFAULT_MODE=general|security` 预设，分别自动写入 `.env` 或 `config.json`），随后编译内嵌前端的单二进制。
 
 #### 2. 手动源码编译单二进制
 
@@ -737,13 +760,13 @@ cd artex-continue
 
 # 1) 复制环境变量模板并设置数据库密码（POSTGRES_PASSWORD 必填）
 cp .env.example .env
-# 编辑 .env：填写强随机 POSTGRES_PASSWORD，可选填入 ANTHROPIC_API_KEY 或 OPENAI_API_KEY
+# 编辑 .env：填写强随机 POSTGRES_PASSWORD，可选设置 ARTEX_DEFAULT_MODE=general|security 及 ANTHROPIC_API_KEY / OPENAI_API_KEY
 
 # 2) 本地构建镜像并后台启动 PostgreSQL + ARTEX
 docker compose up -d --build
 ```
 
-- **访问地址**：打开浏览器访问 **`http://localhost:8787`**（首次进入会自动跳转 `/setup` 初始化管理员密码）。
+- **访问地址**：打开浏览器访问 **`http://localhost:8787`**（首次进入会自动跳转 `/setup` 设置管理员密码，并通过双卡片选择器确认默认进入的工作模式）。
 - **持久化目录说明**：
   - `./data` 绑定挂载至容器 `/app/data`（保存任务工作区文件、会话录、流量与证据 SQLite 库）；
   - `./skills` 绑定挂载至容器 `/app/skills`（宿主机修改或新增 `SKILL.md` 无需重建镜像）；
@@ -781,7 +804,8 @@ ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
     "sslmode": "disable",
     "auto_create": false
   },
-  "skill_dir": ""
+  "skill_dir": "",
+  "default_task_mode": ""
 }
 ```
 
@@ -789,16 +813,22 @@ ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 | :--- | :--- |
 | `ARTEX_PG_DSN` | 最高优先级的 PostgreSQL 连接串（例如 `postgres://artex:<PASSWORD>@127.0.0.1:5432/artex?sslmode=disable`） |
 | `ARTEX_PG_AUTO_CREATE` | 设为 `1` 或 `true` 时允许启动自动执行 `CREATE DATABASE`（首次初始化空集群使用；日常运维建议保持默认关闭，防止库名拼错静默建空库） |
+| `ARTEX_DEFAULT_MODE` | 首次启动初始默认工作模式（`general` 通用工作模式 / `security` 安全渗透模式；优先级：**数据库持久化设置（首次 `/setup` 或系统设置） > `ARTEX_DEFAULT_MODE` > `config.json` `default_task_mode` > 默认 `security`**） |
 | `ARTEX_KEY_DIR` | 指定 `jwt.key` 独立存放目录（Docker 镜像默认 `/app/keys`，宿主机部署默认在可执行文件同级目录） |
 | `ARTEX_SKILL_DIR` | 自定义 `skills/` 根目录路径（默认读取可执行文件同级的 `skills/`） |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | 初始 LLM 凭据（启动后推荐在 Web UI「系统 → LLM」中管理多套供应商配置链、速率限制与推理强度） |
 | `ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` | 可选初始模型协议与模型名（配合 `ARTEX_LLM_BASE_URL`、`ARTEX_LLM_PROXY` 使用） |
 | `ARTEX_NOTIFY_ALLOW_LOCAL` | 设为 `1` 时允许通知推送渠道访问本机环回/链路本地地址（默认拦截以防 SSRF） |
 
-#### 2. 工作模式切换（`general` ↔ `security`）
+#### 2. 默认模式选择与随时切换（安装期 · 首次 `/setup` · 运行时）
 
-1. **全局一键切换**：点击左侧导航栏顶部的 **「通用工作 / 安全渗透」** 分段开关，侧栏菜单将即时切换至对应模式的功能集，并同步更新系统 `default_task_mode` 默认值。
-2. **按任务独立指定**：在「任务 → 新建任务」弹窗或调用 `POST /api/tasks` 接口时，可显式选择 `mode: "general"`（通用自主工作）或 `mode: "security"`（安全渗透测试）；同一套实例中可同时运行或归档两种模式的任务。
+无论初始选择哪一种默认模式，**`general` 与 `security` 两套完整能力及双模式改造前的全部原始默认网安提示词均 100% 内置保留**，并可在全生命周期自由选定或切换：
+
+1. **安装期预设（交互引导与无人值守参数）**：
+   - Windows 原生 [`scripts/windows/install-win.ps1`](scripts/windows/install-win.ps1)：生成 `config.json` 时支持交互式选择初始默认模式，或传 `-DefaultMode general|security`（亦支持读取环境变量 `ARTEX_DEFAULT_MODE`）；
+   - Linux / macOS [`install.sh`](install.sh) 与 Docker Compose：交互式选择或读取 `ARTEX_DEFAULT_MODE=general|security`，自动写入 `.env`（由 [`docker-compose.yml`](docker-compose.yml) 透传）或 `config.json`（`default_task_mode`）。
+2. **首次启动 `/setup` 双卡片确认**：首次打开 Web UI 进入 `/setup` 初始化管理员密码时，页面自动回显安装期预设模式，并提供 **「通用工作模式（`general`）」** 与 **「安全渗透模式（`security`）」** 双卡片选择器一键确认落库。
+3. **运行时全局切换与按任务独立指定**：点击左侧导航栏顶部的 **「通用工作 / 安全渗透」** 分段开关可即时切换全局默认模式与侧栏导航；在「任务 → 新建任务」弹窗或调用 `POST /api/tasks` 时亦可按单任务显式指定 `mode: "general" | "security"`（同一实例可同时运行、归档两种模式任务，所有提示词均可在 `/system/prompts` 随时审阅、对比或一键恢复原版默认）。
 
 #### 3. 反向代理与 HTTPS 部署（Nginx SSE 配置）
 
@@ -876,9 +906,9 @@ server {
 ```text
 artex-continue/
 ├── cmd/artex/             # 单二进制主入口（CLI 参数解析、端口预绑定、完整性自检与优雅停机）
-├── agent/                 # 双模式智能体编排（general_* 与安全模式提示词、交付物/双图工具集、冷图压缩）
-├── server/                # HTTP API / SSE 服务、Engine 调度循环、任务级 LLM 路由、工作区与冷归档
-├── db/                    # PostgreSQL 存储层（幂等 schema.sql、探索 DAG、交付物、资产门禁、本地溢出 Spool）
+├── agent/                 # 双模式智能体编排（general_* 与原版安全模式提示词、只读代码尾段元数据、交付物/双图工具集、冷图压缩）
+├── server/                # HTTP API / SSE 服务、Engine 调度循环、双模式提示词治理、任务级 LLM 路由、工作区与冷归档
+├── db/                    # PostgreSQL 存储层（幂等 schema.sql、探索 DAG、交付物、场景提示词模板库、资产门禁、本地溢出 Spool）
 ├── report/                # 双模式 Markdown 报告引擎（GeneralMarkdown 执行摘要报告 + 安全漏洞报告）
 ├── llmpool/               # 多供应商故障转移池与进程级半开探针健康熔断器
 ├── llmrec/                # 原始 LLM 请求/响应捕获与 Token 计量装饰器
@@ -913,6 +943,8 @@ artex-continue/
 | **任务与双模式编排** | `GET / POST /api/tasks` · `GET / PATCH /api/tasks/{id}` | 查询与创建任务（支持 `mode: "general" \| "security"` 及任务级 `llm_profile_ids` 配置链） |
 | **里程碑与操作约束** | `GET / POST /api/tasks/{id}/goals` · `GET / POST /api/tasks/{id}/constraints` | 在线查看或动态追加可验收里程碑（自动唤醒已完结任务）与 `allow`/`deny` 操作边界 |
 | **通用交付物系统** | `GET / POST /api/tasks/{id}/deliverables` · `GET /api/deliverables` · `GET / PATCH / DELETE /api/deliverables/{id}` | 按任务或全局检索、创建、更新、核验与管理结构化交付物（支持 `kind` / `status` / `q` / `include_content` 过滤） |
+| **双模式提示词治理** | `GET /api/prompts/overview` · `POST /api/prompts/judge/reset` · `GET /api/prompts/export` · `POST /api/prompts/import` · `GET /api/agents/{key}/prompts` · `PUT /api/agents/{key}/prompt` · `POST /api/agents/{key}/prompt/{preview,rollback,reset}` | 双模式角色提示词与收尾/安全裁判词总览、实时变量渲染预览（含只读代码尾段 `code_tail`）、历史版本无损回滚、一键恢复原版/内置默认及 JSON 提示词包导出与 `dry_run` 预检导入 |
+| **场景提示词模板库** | `GET / POST /api/prompt-templates` · `GET / PATCH / PUT / DELETE /api/prompt-templates/{id}` · `POST /api/prompt-templates/{id}/{duplicate,reset}` | 按模式（`general` \| `security`）、分类、标签与关键词管理双模式场景提示词模板，支持一键克隆复制与内置模板恢复默认 |
 | **工作区与冷归档** | `GET /api/workspace/{list,read,download}` · `POST /api/workspace/{write,mkdir,upload}` · `POST /api/tasks/{id}/archive` · `POST /api/task-archives/{id}/restore` | 受限工作区文件在线浏览编辑、任务冷归档打包与跨周期一键恢复 |
 | **实时日志与流事件** | `GET /api/logs` · `GET /api/logs/history` · `GET /api/logs/stream` (SSE) | 实时后端日志流订阅与历史序号分页回溯 |
 
