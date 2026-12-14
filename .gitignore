@@ -1,0 +1,123 @@
+# backend
+/data/
+*.db
+*.db-wal
+*.db-shm
+config.json
+scheduler_state.json
+__pycache__/
+*.pyc
+*.pyo
+
+# frontend
+web/node_modules/
+web/.next/
+web/tsconfig.tsbuildinfo
+web/next-env.d.ts
+*.local
+
+# development tools
+.playwright-mcp/
+.playwright-cli/
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# docs
+# 整个 docs/ 仍是历史镜像，不入库；但 docs/README.md 是导航说明，需要入库。
+# 注意：git 无法在已排除的目录「内部」重新包含文件，所以这里必须用
+# `/docs/*`（排除内容）而不是 `/docs/`（排除目录）——后者会让下面的
+# 否定规则失效（已实测）。副作用：docs/ 下任何文件仍默认被忽略。
+/docs/*
+!/docs/README.md
+
+# os
+.DS_Store
+Thumbs.db
+
+# claude code local state
+.claude/
+
+# 内嵌前端的单二进制产物
+/artex
+# 一键更新在可执行文件旁留下的中间产物（暂存件 / 备份 / 失败版本 / 升级标记）
+/artex.new
+/artex.new.sha256
+/artex.old
+/artex.failed
+/artex.upgrade.json
+/server/webui/dist/
+/dist/
+
+# JWT 签名密钥（运行时生成，存项目根，绝不提交）
+/jwt.key
+
+# Docker 部署生成的本地环境（含密码/密钥，不提交）
+.env
+
+# 调度器运行/模拟产生的事件日志（测试产物，不提交）
+*-events.csv
+
+# bench 基准测试相关（本地产物，不提交）
+/bench/
+/Dockerfile.bench
+/Dockerfile.bench.v2
+# cross-review probe scratch (temp files from the fork hardening rounds; never
+# part of the deliverable — R36 found these repeatedly getting staged by -A)
+/.f[0-9]*/
+/.r[0-9]*/
+/.f[0-9]*_*
+/.r[0-9]*_*
+/zz_verify_*/
+*.test.exe
+
+# open-code-review 输出
+/.ocrout/
+/.ocrout2/
+
+# 本地编译产物
+/artex.exe
+
+# 一次性探针/脚手架
+/hack/
+/*.exe
+
+# nohup 启动脚本的日志(0 字节空文件曾被提交;运行产物不属于仓库 — R63 卫生项)
+/nohup.out
+
+# OCR/审查组的临时产物（R70 审计发现未被忽略，会污染交付面）
+.ocrr*/
+/tmp_f[0-9]*/
+# zz_*_test.go 是正式回归测试（R78/F137 的守卫网）→ 必须入库，不忽略
+!zz_*_test.go
+.r[0-9]*.go
+# R398 · 上面的模式只匹配**文件**（`.r64.go`），不匹配**目录**（`.r64/`）。
+# 结果仓库里堆了 240MB+ 的 `.r64/`、`.r131_build/`、`.r83/` 等目录，
+# 全部未忽略 ⇒ `git grep` 每次都要爬进去 ⇒ **ocr 审查连续 5 次 `git grep timed out`**。
+# 加斜杠明确匹配目录。
+.r[0-9]*/
+.f[0-9]*/
+# 临时探针（明确命名）—— 正式测试 zz_*_test.go 必须入库
+zz_*probe[!_.]*
+zz_*scratch*
+h/
+
+# 临时探针/夹具（收口时清理）
+cmd/f138probe*
+tools_r84_fixture.sql
+*_fixture.sql
+*scratch_test.go
+.ocr*
+.pgpass*
+r133_*.sh
+
+# R147/R152 图片夹具（~42 MiB，44 个文件）—— 由入库的脚本生成，不入库。
+# 生成: python testdata/gen/r147_gen.py   （测试缺夹具时会自动调用）
+/testdata/r147_assets/
+
+# R354: 测试隔离集群的孤儿数据目录（71MB，代码/脚本零引用）
+/.testpg/
+!/docs/TEST-ISOLATION-F285.md
+.tmp_*
+COMMIT_MSG_*.txt

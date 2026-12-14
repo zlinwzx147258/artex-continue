@@ -1,0 +1,29 @@
+{
+  "_comment": "复制为 config.json（或用环境变量 ARTEX_CONFIG 指定其它路径）。本文件仅含 database 与 skill_dir 两项；LLM 等其余配置走环境变量或应用内设置，不在此文件。",
+
+  "_comment_database": "PostgreSQL 连接。优先级：环境变量 ARTEX_PG_DSN > 本文件 database。两种写法二选一：(A) 填下面的分字段；(B) 只填 database.dsn 一个完整连接串。",
+  "database": {
+    "host": "127.0.0.1",
+    "port": 5433,
+    "user": "artex",
+    "password": "",
+    "dbname": "artex",
+    "sslmode": "disable",
+
+    "_comment_auto_create": "是否允许启动时自动建库（**默认 false，即 fail-closed**）。false 时若 dbname 指向的库不存在，启动会**直接报错并退出（退出码 74）**，不会创建一个空库；true 时才会先 CREATE DATABASE 再继续，并在 stderr 打印一行醒目提示。为什么默认是 false：过去它是无条件建库的，于是「dbname 打错一个字」与「首次部署」两种情况无法区分——打错时进程会悄悄建出空库、跑完幂等 schema、**启动成功**，而真正的数据还在原来那个库里，现场表现就是「数据全没了」且日志里没有任何线索。首次部署（全新集群 / 从未初始化过的 Docker 卷）才需要这个便利，那是运维一次性显式开启的动作，而打错字不是。也可用环境变量 ARTEX_PG_AUTO_CREATE 覆盖（1/true 开启，其余值一律关闭）。",
+    "auto_create": false
+  },
+
+  "_comment_database_dsn": "写法 (B)：删掉上面的 database，改用完整 DSN。dsn 非空时会忽略分字段。",
+  "_example_database_dsn": {
+    "database": {
+      "dsn": "postgres://user:pass@db.example.com:5432/artex?sslmode=require"
+    }
+  },
+
+  "_comment_skill_dir": "skill 根目录（每个子目录一个 skill，含 SKILL.md）。优先级：环境变量 ARTEX_SKILL_DIR > 本字段 > 默认（可执行文件同级的 skills/）。留空或删除本字段即用默认。相对路径相对当前工作目录解析。",
+  "skill_dir": "/opt/artex/skills",
+
+  "_comment_integrity": "进程完整性（Integrity Level）策略，仅 Windows 有效。优先级：环境变量 ARTEX_INTEGRITY > 本字段 > 默认。可选值：(1) \"current\"（或删除本字段）＝不改动进程完整性，仅做启动自检，低于 Medium 时告警；(2) \"medium\"＝若低于 Medium 则尝试提升，提升失败会醒目报错（提升需要 SeTcbPrivilege，非提权进程从 Low 提升通常失败，此时按修复命令处理文件标签并重启更可靠）；(3) \"low\"＝主动降到 Low，把 worker 的 shell 沙箱化——注意这会限制 worker 能力：无法写入 Medium 位置、无法对其它进程做写操作（内存读取/注入类工具会失败）、部分文件与注册表写入被 UAC 虚拟化重定向。填了非法值会报错并按 current 处理。非 Windows 平台该字段被接受但无操作（会打印一行说明）。",
+  "integrity": "current"
+}

@@ -1,0 +1,48 @@
+# syntax=docker/dockerfile:1
+#
+# 源码 Docker 构建入口：不依赖原作者的 Docker Hub 镜像，也不要求宿主机安装 Go/Node。
+# 保留 Dockerfile 给原有的预编译二进制/CI 构建使用。
+
+FROM node:22-bookworm AS frontend
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build:static
+
+FROM golang:1.26.3-bookworm AS backend
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+COPY --from=frontend /src/web/out/ /src/server/webui/dist/
+RUN CGO_ENABLED=0 GOOS=linux \
+    go build -tags embedui -trimpath -ldflags="-s -w" -o /out/artex ./cmd/artex
+
+# 运行时能力与原 Dockerfile 对齐（Python、Node、Playwright、常用测试工具）。
+FROM python:3.12-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates ripgrep curl wget vim git jq unzip \
+      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest \
+    && playwright-cli --help \
+    && playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=backend /out/artex /app/artex
+COPY start.sh /app/start.sh
+COPY skills/ /app/skills/
+RUN chmod +x /app/artex /app/start.sh
+# data/（SQLite 等）与 JWT 签名密钥目录的持久化点。通过 ARTEX_KEY_DIR=/app/keys
+# 放入独立目录卷（见 cmd/artex/main.go），刻意不放 dataDir（可经 /api/workspace
+# 浏览，见 F86/F124），并避免 Docker VOLUME 把 /app/jwt.key 建成目录导致 EISDIR。
+# 与 Dockerfile 保持一致。
+ENV ARTEX_KEY_DIR=/app/keys
+RUN mkdir -p /app/data /app/keys
+VOLUME ["/app/data", "/app/keys"]
+EXPOSE 8787 8788
+ENTRYPOINT ["/app/start.sh"]
+CMD ["-addr", ":8787", "-proxy", ":8788"]

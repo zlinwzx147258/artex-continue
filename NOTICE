@@ -1,0 +1,51 @@
+ARTEX Continue (artex-continue)
+Copyright (c) 2026 ARTEX Continue Contributors (https://github.com/zlinwzx147258/artex-continue)
+
+This repository is a modified open-source continuation of ARTEX, distributed
+under the GNU Affero General Public License v3.0 (AGPL-3.0). See the root
+`LICENSE` file for full license terms, including the AGPL-3.0 §13 network
+interaction source availability requirement.
+
+================================================================================
+AGPL-3.0 §5 Modification Notice
+================================================================================
+
+Prominent Notice of Modification (2026-12-14):
+This work is derived from the archived upstream ARTEX v0.3.15 codebase and has
+been substantially modified in 2026 by the ARTEX Continue project, including:
+- 55 engineering hardening batches and a full 550/550 production-file 3-layer
+  code audit resolving 108 confirmed Critical/High security, concurrency,
+  storage, Docker packaging, and frontend defects;
+- Native Multimodal Vision support across Anthropic, OpenAI Chat, and OpenAI
+  Responses adapters with pixel/dimension/size budget enforcement;
+- Dual-Mode 24-hour Autonomous Work Platform architecture (`general` mode with
+  structured `task_deliverables`, 5 dedicated `general_*` built-in agents, 4
+  domain workflow skills, progress-based stall detection, and Executive
+  Markdown reports, alongside 100% backward-compatible `security` mode).
+
+================================================================================
+Upstream Attribution & Third-Party Acknowledgments
+================================================================================
+
+1. ARTEX & Embedded `third_party/norma` Runtime
+   Original Author: Autumn-27 (https://github.com/Autumn-27/ARTEX,
+                    https://github.com/Autumn-27/norma v0.4.3)
+   License: GNU AGPL-3.0
+   Source Archival Mirrors (v0.3.15):
+   - mhtsec/ARTEX
+   - Glasden/ARTEX
+   Original ARTEX Contributors: Autumn-27, RuoJi6, luckone, dingpotian,
+   begininvoke, lornlee, pphua, yumusb, and upstream community contributors.
+   Note: `third_party/norma/` is a vendored and modified derivative of
+   `github.com/Autumn-27/norma v0.4.3`, distributed under this repository's
+   AGPL-3.0 terms.
+
+2. Frontend Admin Dashboard Template (`web/`)
+   Original Author: Mohammed Arham Khan
+   Project: next-shadcn-admin-dashboard
+   License: MIT License (see `web/LICENSE`, retained verbatim)
+
+3. Referenced Open-Source Projects & Inspiration
+   - RuoJi6/AegisHook (`CallDetail.vue` traffic detail interaction reference)
+   - Autumn-27/ScopeSentry (asset integration)
+   - oritera/Cairn (autonomous agent architecture reference)

@@ -1,0 +1,100 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-artex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 设置 POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-artex}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-artex} -d ${POSTGRES_DB:-artex}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  artex:
+    # 从源码本地构建完整运行镜像（Dockerfile.source 自行构建前端与 Go 后端）。
+    build:
+      context: .
+      dockerfile: Dockerfile.source
+    image: artex:${ARTEX_TAG:-latest}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ARTEX_PG_DSN: postgres://${POSTGRES_USER:-artex}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-artex}?sslmode=disable
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ARTEX_LLM_PROVIDER: ${ARTEX_LLM_PROVIDER:-}
+      ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-}
+      ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-}
+      ARTEX_LLM_PROXY: ${ARTEX_LLM_PROXY:-}
+    ports:
+      - "8787:8787"
+      - "127.0.0.1:8788:8788"
+    volumes:
+      # 把数据目录（SQLite 等）绑定到项目根目录的 data/，方便在宿主机直接查看/备份。
+      - ./data:/app/data
+      # ⚠️ jwt.key **不在这里**：密钥保存在独立目录 /app/keys/jwt.key
+      # （镜像默认 ENV ARTEX_KEY_DIR=/app/keys），刻意与可经 /api/workspace 浏览的
+      # /app/data 物理隔离，防止文件管理器读取签名密钥。
+      #
+      # 「容器重建不丢 key」由镜像里的目录卷 VOLUME ["/app/data", "/app/keys"] 保证
+      # （Dockerfile / Dockerfile.source）：Docker 会为 /app/keys 建独立卷并跨重建保留，
+      # 彻底避免旧版单文件卷将 /app/jwt.key 建为空目录导致 EISDIR 启动失败的问题。
+      #
+      # 如需在宿主机持久化或备份密钥，可挂载目录卷（例如 - ./keys:/app/keys）或使用：
+      #   docker compose cp artex:/app/keys/jwt.key ./jwt.key     # 取出
+      #   docker compose cp ./jwt.key artex:/app/keys/jwt.key     # 回灌
+      #
+      # 把项目根目录的 skills 挂进容器（覆盖镜像内置的 /app/skills）；
+      # 改 skill 无需重建镜像，容器读的就是宿主机这份。
+      - ./skills:/app/skills
+    # 重启策略不能是 unless-stopped / always：那会与 start.sh 的 74 语义正面冲突。
+    #
+    # start.sh 是 ENTRYPOINT（Dockerfile:44 / Dockerfile.source:41），它已经把
+    # "退出码 → 是否重启" 这件事做完了：74（启动注定失败：端口被占 / 地址非法 /
+    # DB 配置错）重试有限次后主动退出，就是为了给用户一个明确的失败信号，而不是
+    # 一场重启风暴。但 unless-stopped 无视退出码，容器一退就再拉一遍，于是
+    # start.sh 的 74 分类在 Docker 部署下等于白做——容器仍被无限重启。
+    #
+    # on-failure 只对非 0 退出码重启，正好让 start.sh 的判定成为有效的最终裁决者。
+    #
+    # 为什么是 5（而不是无上限）：
+    #   1. Docker 的 on-failure 重试计数**永不自动清零**。计数器只在容器被外部
+    #      start/restart 时重置（moby: containerStart(resetRestartManager=true)），
+    #      自动重启路径走的是 resetRestartManager=false。所以它等于 in-flight
+    #      熔断器，而不是"每个健康周期重新计数"——健康周期重新计数的是*退避窗口*
+    #      （跑满 10s 后 backoff 归零），两者不是一回事。
+    #   2. 内层 start.sh 已对 74 重试过 5 次（UPGRADE_RETRY_LIMIT，为的是让
+    #      selfupdate 的自动回滚攒够 attempts）。取值 ≤5 会被正常回滚流程提前耗尽，
+    #      容器会在回滚后的干净启动前被 Docker 判定为失败。5 是在"两条路径都不被
+    #      截断"与"约 30 次尝试后停下"之间取的折中。
+    #
+    # 自更新会不会被误判：不会。
+    #   - ExitRestart=75 退出是"更新已就绪"，由 start.sh 以 75 向上传递；它按
+    #     on-failure 口径属于失败，Docker 照常重启，换装继续。
+    #   - 容器启动成功（≥10s）后，Docker 的退避窗口归零；而把容器留成 Restarting
+    #     的是内层 start.sh 自己的等待，不是 Docker 的退避，所以不存在双重退避。
+    #
+    # 容器里"页面一键更新"其实是死路（运维最容易踩的坑）：
+    #   容器内 selfupdate 换的是**镜像层**里的 /app/artex。它不在任何 volume 里
+    #   （下面只挂了 data/ 与 skills/），所以 `docker compose up -d` 重建容器就
+    #   退回镜像自带的版本；而且镜像里的 playwright / nmap 等工具链也不会跟着升级。
+    #   容器部署要用「换镜像」更新：
+    #       docker compose build artex && docker compose up -d artex
+    #   这也正是上面 on-failure 的取值**不必**迁就"容器内回滚攒 attempts"的原因
+    #   ——容器里根本走不到那一步。（README「Docker 下只换程序、不换镜像」一节同此。）
+    #
+    # 已知取舍（有意接受）：
+    #   - on-failure 在 Docker daemon / 宿主机重启后**不会**自动拉起容器
+    #     （官方文档明确："It doesn't restart the container if the daemon restarts"）。
+    #     代价是宿主机重启后需要 `docker compose up -d`；换来的是"注定失败时真正
+    #     停下来"。若某套部署更看重开机自启，就把这里改回 unless-stopped，并改为
+    #     依赖 start.sh 的有限重试 + 升级标记熔断来收敛。
+    restart: on-failure:5
+
+volumes:
+  pgdata:

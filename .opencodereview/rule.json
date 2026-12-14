@@ -1,0 +1,46 @@
+{
+  "excludes": [
+    "**/*.md",
+    "**/*.png",
+    "**/*.jpg",
+    "**/*.jpeg",
+    "**/*.ico",
+    "**/*.svg",
+    "**/*.gif",
+    "**/*.woff",
+    "**/*.woff2",
+    "**/package-lock.json",
+    "**/node_modules/**",
+    "**/.next/**",
+    "**/out/**",
+    "**/dist/**",
+    "**/screenshots/**",
+    "**/web/media/**",
+    "**/web/public/**",
+    "**/testdata/**",
+    "third_party/norma/examples/**",
+    "third_party/norma/cmd/**"
+  ],
+  "rules": [
+    {
+      "path": "**/*.go",
+      "merge_system_rule": true,
+      "rule": "这是 ARTEX 渗透测试系统的**加固分支**，本轮改动全部是「修性能 + 修严重缺陷 + 新增多模态读图」。审查目标是**找出这批改动引入的新缺陷**，不是罗列存量风格问题。优先检查：1) 改动是否破坏了原有行为契约（返回值语义、错误传播路径、锁保护范围、事务边界、响应字段名）；2) 并发正确性：新引入的双检锁/单写队列/channel 是否有丢失唤醒、死锁、panic 可能，是否引入了原本不存在的竞态；3) 错误处理：原本 fail-open 的地方是否真的变成 fail-closed，有没有把「不可恢复错误」和「无数据」混为一谈；4) 资源：新增的 goroutine/timer/连接/文件描述符是否有退出路径；5) 性能改动的正确性：把「锁内重活」移出锁后，是否失去了原本依赖锁提供的原子性保证（TOCTOU、GC 竞态、快照不一致）；6) 迁移与幂等：schema.sql 的 DO 块迁移是否对已部署库生效、是否可能卡在 ACCESS EXCLUSIVE 锁上。只报告能在代码中指出具体触发路径的问题；不要报告命名、注释措辞、格式。"
+    },
+    {
+      "path": "**/*.tsx",
+      "merge_system_rule": true,
+      "rule": "这是 ARTEX 前端。本轮改动集中在：把渲染期重计算移入 useMemo/useCallback、给轮询加去重与取消、修复跨任务状态泄漏、多模态附件 UI。审查目标是**找出这批改动引入的新缺陷**。优先检查：1) **hook 依赖数组**：useMemo/useCallback/useEffect 是否漏依赖（会引入 stale closure，这是前端最危险的回归）或多了不必要的依赖（会导致缓存失效、性能回退）；2) 请求竞态：新增的 AbortController/序号守卫是否覆盖了所有回调路径（then/catch/finally 都要判）；3) 组件提取（memo/模块级）后，原本通过闭包捕获的值是否仍正确传入；4) 状态复位是否漏项或误复位（把不该清的清了会导致功能丢失）；5) 轮询去重是否会导致「永久不再请求」（漏掉清理或标记未复位）。只报告能指出具体触发条件的问题，不报告样式、命名、文案。"
+    },
+    {
+      "path": "**/*.ts",
+      "merge_system_rule": true,
+      "rule": "ARTEX 前端工具库。本轮改动含：请求超时/取消的桥接、类型收紧（可空）。审查重点：1) 新增的 AbortController/超时是否正确桥接外部 signal（外部取消能否传导、超时后是否清理 timer 避免泄漏）；2) 类型从非空改为可空后，是否所有调用点都处理了 null；3) 是否改变了对外 API 的签名兼容性。"
+    },
+    {
+      "path": "**/schema.sql",
+      "merge_system_rule": true,
+      "rule": "这是每次启动都会幂等重跑的 schema 迁移脚本。审查重点：1) **DO 块的判断条件是否严密**（列/约束/索引缺失的每种组合下，脚本是否都能收敛到目标状态）；2) 是否可能因**同名异定义**而永远不重建（CREATE INDEX IF NOT EXISTS 的经典陷阱）；3) 并发/锁：新加的 DDL 是否会长时间持有 ACCESS EXCLUSIVE 锁；4) 多语句 Exec（隐式事务）下，任一语句失败是否会让整份 schema 回滚导致服务起不来。"
+    }
+  ]
+}

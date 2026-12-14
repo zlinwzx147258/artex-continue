@@ -1,0 +1,222 @@
+name: vision-e2e
+
+# F259 / goal ③ · R326 ① ② ④
+#
+# Why this file exists: before it the repository had exactly one workflow
+# (release.yml, on tag push) and it never ran `go test`. R326 measured the
+# consequence — the vision path's only real-provider test is gated behind
+# ARTEX_VISION_E2E, so `--- SKIP: TestVisionE2ERealProvider` was the entire CI
+# story, and the single real run (F231) has no second record anywhere.
+#
+# Three jobs, two contracts, deliberately under different triggers:
+#
+#   mock       — every push/PR. No key, no network, no cost. Drives all three
+#                adapters (anthropic, openai, openai-responses) through
+#                Provider.Complete against an httptest upstream, so the coverage
+#                is a real request→parse round-trip, not a buildBody shape
+#                assertion. This is the gate.
+#
+#   real       — nightly/manual ONLY, with a real key from Secrets. SKIPPED (not
+#                failed) when the secret is absent, so forks and PRs stay green
+#                while the maintainer's nightlies still produce a run record.
+#
+#   regression — the whole llm package, so the vision tests cannot be made green
+#                by breaking a neighbour. This is the repository's only
+#                `go test` in CI; R326 ② measured zero.
+#
+# A pull_request can never reach `real`: a fork PR cannot read secrets, and a
+# keyed job that silently skips is worse than one that cannot be dispatched. The
+# job-level `if` makes that structural rather than data-dependent.
+#
+# Log paths go to $RUNNER_TEMP, not /tmp: upload-artifact resolves paths against
+# the workspace unless given an absolute one, and a shared /tmp across steps is
+# an assumption worth not making.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  schedule:
+    # 17:23 UTC = 01:23 Asia/Shanghai. Off-minute on purpose: GitHub's scheduler
+    # is congested at :00 and delays those runs by up to an hour.
+    - cron: "23 17 * * *"
+  workflow_dispatch:
+    inputs:
+      run_real:
+        description: "Run the billable real-provider call (needs provider secrets)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------- mock -----
+  mock:
+    name: mock providers (no key, no network)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # Mirrors third_party/norma/go.mod (`go 1.26.3`) so CI compiles with
+          # the version the module declares. cache-dependency-path is explicit
+          # because the repo root's go.mod belongs to a different module.
+          go-version-file: third_party/norma/go.mod
+          cache: true
+          cache-dependency-path: third_party/norma/go.sum
+
+      # Fixture + wire shape + assertion integrity. Runs before the round-trip
+      # test so a broken PNG fixture reads as a fixture bug rather than being
+      # blamed on an adapter.
+      - name: Vision fixture, wire shape and assertion self-checks
+        working-directory: third_party/norma
+        run: |
+          set -o pipefail
+          go test ./llm/ -run 'TestVisionBlockSerializationAllProviders|TestVisionE2EAssertionRejectsBadAnswers' -count=1 -v | tee "$RUNNER_TEMP/f259-shape.log"
+
+      # The gate. `set -o pipefail` is load-bearing: without it `| tee` returns
+      # tee's status 0 and a failing go test goes green — the exact false-green
+      # this repo has been burned by.
+      - name: Vision E2E against mock providers (all three formats)
+        working-directory: third_party/norma
+        run: |
+          set -o pipefail
+          go test ./llm/ -run 'TestVisionE2EMock' -count=1 -v -timeout 300s | tee "$RUNNER_TEMP/f259-mock.log"
+
+      # Record: R326 ④ complained the one real run left no reusable artifact.
+      # Every CI run now emits its own evidence, pass or fail.
+      - name: Upload vision evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vision-e2e-mock-${{ github.run_id }}
+          path: ${{ runner.temp }}/f259-*.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ---------------------------------------------------------------- real -----
+  real:
+    name: real provider (nightly/manual, billable)
+    runs-on: ubuntu-latest
+    # Structural gate, not a data-dependent skip: only a schedule event or an
+    # explicit dispatch with run_real=true can reach this job, so no PR can be
+    # tricked into spending the maintainer's key.
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_real)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/norma/go.mod
+          cache: true
+          cache-dependency-path: third_party/norma/go.sum
+
+      # Secrets are passed as env vars only: never written to a file, never
+      # echoed. Missing secrets SKIP rather than fail, so a repository without
+      # them configured still has a green nightly.
+      - name: Check for credentials
+        id: creds
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+            echo "have_anthropic=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "have_anthropic=0" >> "$GITHUB_OUTPUT"
+            echo "::notice::ANTHROPIC_API_KEY secret is not configured; the anthropic real call is skipped."
+          fi
+          if [ -n "${OPENAI_API_KEY:-}" ]; then
+            echo "have_openai=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "have_openai=0" >> "$GITHUB_OUTPUT"
+            echo "::notice::OPENAI_API_KEY secret is not configured; the openai real calls are skipped."
+          fi
+
+      # R326 ③ in its strongest form: ALL THREE formats against a real endpoint,
+      # not just anthropic. Separate steps (not a matrix) so a missing OPENAI
+      # key skips only the OpenAI flavours and anthropic still runs.
+      #
+      # Cost: at most 3 calls per nightly. Each test pins MaxRetries:-1 and
+      # EmptyResponseRetries:-1, so a failure is one bill, never a retry storm.
+      - name: Real vision E2E — anthropic
+        if: steps.creds.outputs.have_anthropic == '1'
+        working-directory: third_party/norma
+        env:
+          ARTEX_VISION_E2E: "1"
+          ARTEX_VISION_E2E_FORMAT: anthropic
+          ARTEX_VISION_E2E_BASE_URL: https://api.anthropic.com
+          ARTEX_VISION_E2E_MODEL: ${{ vars.VISION_E2E_ANTHROPIC_MODEL }}
+          ARTEX_VISION_E2E_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -o pipefail
+          go test ./llm/ -run 'TestVisionE2ERealProvider' -count=1 -v -timeout 300s | tee "$RUNNER_TEMP/f259-real-anthropic.log"
+
+      - name: Real vision E2E — openai (chat completions)
+        if: steps.creds.outputs.have_openai == '1'
+        working-directory: third_party/norma
+        env:
+          ARTEX_VISION_E2E: "1"
+          ARTEX_VISION_E2E_FORMAT: openai
+          ARTEX_VISION_E2E_BASE_URL: https://api.openai.com/v1
+          ARTEX_VISION_E2E_MODEL: ${{ vars.VISION_E2E_OPENAI_MODEL }}
+          ARTEX_VISION_E2E_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -o pipefail
+          go test ./llm/ -run 'TestVisionE2ERealProvider' -count=1 -v -timeout 300s | tee "$RUNNER_TEMP/f259-real-openai.log"
+
+      - name: Real vision E2E — openai-responses
+        if: steps.creds.outputs.have_openai == '1'
+        working-directory: third_party/norma
+        env:
+          ARTEX_VISION_E2E: "1"
+          ARTEX_VISION_E2E_FORMAT: openai-responses
+          ARTEX_VISION_E2E_BASE_URL: https://api.openai.com/v1
+          ARTEX_VISION_E2E_MODEL: ${{ vars.VISION_E2E_OPENAI_MODEL }}
+          ARTEX_VISION_E2E_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -o pipefail
+          go test ./llm/ -run 'TestVisionE2ERealProvider' -count=1 -v -timeout 300s | tee "$RUNNER_TEMP/f259-real-responses.log"
+
+      - name: Upload real-run evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vision-e2e-real-${{ github.run_id }}
+          path: ${{ runner.temp }}/f259-real-*.log
+          if-no-files-found: warn
+          retention-days: 90
+
+  # ----------------------------------------------------------- regression -----
+  regression:
+    name: llm package regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: third_party/norma/go.mod
+          cache: true
+          cache-dependency-path: third_party/norma/go.sum
+
+      # The whole package: the vision tests must not be made green by breaking a
+      # neighbour. This is also the only `go test` in the repository's CI — R326
+      # ② measured zero in release.yml.
+      - name: go test ./llm/
+        working-directory: third_party/norma
+        run: |
+          set -o pipefail
+          go test ./llm/ -count=1 -timeout 900s | tee "$RUNNER_TEMP/f259-regression.log"
+
+      - name: Upload regression log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: llm-regression-${{ github.run_id }}
+          path: ${{ runner.temp }}/f259-regression.log
+          if-no-files-found: warn
+          retention-days: 30
