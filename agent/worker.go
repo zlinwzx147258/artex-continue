@@ -412,7 +412,9 @@ func appendAgentNetworkTools(tools []actool.CoreTool, pcfg ProxyConfig, general 
 // only reads from ALL_PROXY, not HTTP(S)_PROXY) works in the capture-off path.
 // NO_PROXY/no_proxy are always populated via traffic.NormalizeNoProxy when proxying.
 // When proxyAddr is empty and explicitDirect is true (or proxyAddr == "direct"),
-// proxy env vars are explicitly cleared so host OS proxies cannot hijack children.
+// proxy env vars are explicitly cleared AND NO_PROXY/no_proxy are set to "*" so
+// neither host OS env proxies nor Windows Registry system proxies (which Python
+// requests/urllib consult when HTTP_PROXY is empty) can hijack children.
 func proxyEnv(proxyAddr, caCert, noProxy string, explicitDirect bool) []string {
 	proxyAddr = strings.TrimSpace(proxyAddr)
 	if traffic.IsDirectSentinel(proxyAddr) {
@@ -426,6 +428,7 @@ func proxyEnv(proxyAddr, caCert, noProxy string, explicitDirect bool) []string {
 		return []string{
 			"HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=",
 			"http_proxy=", "https_proxy=", "all_proxy=",
+			"NO_PROXY=*", "no_proxy=*",
 		}
 	}
 	normNoProxy := traffic.NormalizeNoProxy(noProxy)

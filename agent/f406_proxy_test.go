@@ -31,7 +31,9 @@ func TestF406ProxyEnvNoProxyAndExplicitDirect(t *testing.T) {
 	}
 
 	// Explicit direct mode (empty + explicitDirect=true OR "direct" sentinel):
-	// MUST explicitly clear all 6 proxy env vars to override stray host OS proxies.
+	// MUST explicitly clear all 6 proxy env vars AND set NO_PROXY=*/no_proxy=*
+	// so neither host OS env proxies nor Windows Registry system proxies (e.g.
+	// Python requests/urllib fallback) can hijack children.
 	for name, directEnv := range map[string][]string{
 		"explicitDirect": proxyEnv("", "", "", true),
 		"directSentinel": proxyEnv("direct", "/ca.pem", "", false),
@@ -47,6 +49,12 @@ func TestF406ProxyEnvNoProxyAndExplicitDirect(t *testing.T) {
 			v, exists := m[k]
 			if !exists || v != "" {
 				t.Errorf("%s: expected %s=\"\" (exists=%v, val=%q)", name, k, exists, v)
+			}
+		}
+		for _, k := range []string{"NO_PROXY", "no_proxy"} {
+			v, exists := m[k]
+			if !exists || v != "*" {
+				t.Errorf("%s: expected %s=\"*\" (exists=%v, val=%q)", name, k, exists, v)
 			}
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -514,33 +515,147 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 // ---------- http:原生请求 + 代理 ----------
 
+const (
+	minDynamicHTTPTimeoutMs = 1000
+	maxDynamicHTTPTimeoutMs = 300000
+)
+
+func clampHTTPTimeoutMs(ms int64) int {
+	if ms < minDynamicHTTPTimeoutMs {
+		return minDynamicHTTPTimeoutMs
+	}
+	if ms > maxDynamicHTTPTimeoutMs {
+		return maxDynamicHTTPTimeoutMs
+	}
+	return int(ms)
+}
+
+func parseDynamicTimeoutMs(v any) (int, bool) {
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || x <= 0 {
+			return 0, false
+		}
+		if x >= float64(maxDynamicHTTPTimeoutMs) {
+			return maxDynamicHTTPTimeoutMs, true
+		}
+		if x <= float64(minDynamicHTTPTimeoutMs) {
+			return minDynamicHTTPTimeoutMs, true
+		}
+		return int(x), true
+	case int:
+		if x <= 0 {
+			return 0, false
+		}
+		return clampHTTPTimeoutMs(int64(x)), true
+	case int64:
+		if x <= 0 {
+			return 0, false
+		}
+		return clampHTTPTimeoutMs(x), true
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			if n <= 0 {
+				return 0, false
+			}
+			return clampHTTPTimeoutMs(n), true
+		}
+		if f, err := x.Float64(); err == nil {
+			return parseDynamicTimeoutMs(f)
+		}
+	}
+	return 0, false
+}
+
+func applyDynamicHeaders(req *http.Request, raw any) {
+	if raw == nil {
+		return
+	}
+	var hdrs map[string]any
+	switch x := raw.(type) {
+	case map[string]any:
+		hdrs = x
+	case map[string]string:
+		for k, v := range x {
+			hk := strings.TrimSpace(k)
+			hv := strings.TrimSpace(v)
+			if hk == "" || hv == "" {
+				continue
+			}
+			req.Header.Set(hk, hv)
+		}
+		return
+	case string:
+		trimmed := strings.TrimSpace(x)
+		if !strings.HasPrefix(trimmed, "{") {
+			return
+		}
+		if err := json.Unmarshal([]byte(trimmed), &hdrs); err != nil {
+			return
+		}
+	default:
+		return
+	}
+	for k, v := range hdrs {
+		hk := strings.TrimSpace(k)
+		if hk == "" || v == nil {
+			continue
+		}
+		var hv string
+		if sv, ok := scalarStr(v); ok {
+			hv = strings.TrimSpace(sv)
+		} else {
+			hv = strings.TrimSpace(fmt.Sprint(v))
+		}
+		if hv == "" {
+			continue
+		}
+		req.Header.Set(hk, hv)
+	}
+}
+
 func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec httpExec
 	if err := json.Unmarshal(execRaw, &spec); err != nil {
 		return actool.Errorf("http 执行规格解析失败: " + err.Error()), nil
 	}
-	method := strings.ToUpper(strings.TrimSpace(spec.Method))
+	method := strings.ToUpper(strings.TrimSpace(renderHTTPTemplate(spec.Method, params)))
 	if method == "" {
 		method = "GET"
 	}
-	rawURL := renderTemplate(spec.URL, params, identity)
-	if strings.TrimSpace(rawURL) == "" {
+	rawURL := strings.TrimSpace(renderHTTPTemplate(spec.URL, params))
+	if rawURL == "" {
 		return actool.Errorf("http url 为空"), nil
 	}
 	var bodyReader io.Reader
 	if spec.Body != "" {
-		bodyReader = strings.NewReader(renderTemplate(spec.Body, params, identity))
+		if renderedBody := renderHTTPTemplate(spec.Body, params); renderedBody != "" {
+			bodyReader = strings.NewReader(renderedBody)
+		}
 	}
-	runCtx, cancel := context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 30000))
+	timeout := timeoutOr(spec.TimeoutMs, 30000)
+	if ms, ok := parseDynamicTimeoutMs(params["timeout_ms"]); ok {
+		timeout = time.Duration(ms) * time.Millisecond
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(runCtx, method, rawURL, bodyReader)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
 	for k, v := range spec.Headers {
-		req.Header.Set(k, renderTemplate(v, params, identity))
+		hk := strings.TrimSpace(k)
+		if hk == "" {
+			continue
+		}
+		rendered := strings.TrimSpace(renderHTTPTemplate(v, params))
+		if rendered == "" && strings.Contains(v, "{") {
+			continue
+		}
+		req.Header.Set(hk, rendered)
 	}
-	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
+	applyDynamicHeaders(req, params["headers"])
+	client := &http.Client{Timeout: timeout}
 	// perf: httpProxyTransport allocates a fresh Transport per call (it never caches),
 	// so leaving it alone strands its idle pool until IdleConnTimeout (90s default) —
 	// one residual connection + readLoop/writeLoop goroutine per HTTP tool call, which
@@ -554,7 +669,30 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	// bounds authorized scope). What the guard refuses is the segment no probe step
 	// needs and every credential thief wants: link-local/metadata, 0.0.0.0,
 	// multicast. ARTEX_EGRESS_STRICT=1 adds loopback.
-	tr, err := s.httpProxyTransport(spec)
+	renderedProxy := strings.TrimSpace(renderHTTPTemplate(spec.Proxy, params))
+	if renderedProxy == "" && !strings.Contains(spec.Proxy, "{") {
+		if p, ok := params["proxy"].(string); ok && strings.TrimSpace(p) != "" {
+			renderedProxy = strings.TrimSpace(p)
+		}
+	}
+	useRec := spec.UseRecordingProxy
+	if rawURP, exists := params["use_recording_proxy"]; exists {
+		switch v := rawURP.(type) {
+		case bool:
+			useRec = v
+		case string:
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "true":
+				useRec = true
+			case "false":
+				useRec = false
+			}
+		}
+	}
+	tr, err := s.httpProxyTransport(httpExec{
+		Proxy:             renderedProxy,
+		UseRecordingProxy: useRec,
+	})
 	if err != nil {
 		return actool.Errorf("代理配置无效: " + err.Error()), nil
 	}
@@ -576,19 +714,32 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	// the CloseIdleConnections above tears that pool down.
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	out := map[string]any{"status": resp.StatusCode, "body": string(respBody)}
+	respHeaders := make(map[string]string, len(resp.Header))
+	for k, vals := range resp.Header {
+		respHeaders[k] = strings.Join(vals, ", ")
+	}
+	out := map[string]any{
+		"status":  resp.StatusCode,
+		"body":    string(respBody),
+		"headers": respHeaders,
+	}
+	if resp.Request != nil && resp.Request.URL != nil {
+		out["final_url"] = resp.Request.URL.String()
+	}
 	b, _ := json.Marshal(out)
 	return actool.Text(actool.Capture(tc, string(b))), nil
 }
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
-// (direct). use_recording_proxy routes through the active system egress/recording
+// (direct). Explicit spec.Proxy (including the "direct" sentinel) always takes
+// precedence over use_recording_proxy; when spec.Proxy is empty and
+// use_recording_proxy is true, routes through the active system egress/recording
 // proxy + trusts its MITM CA when capture is on.
 // Fails closed (returns error) when a configured proxy URL is invalid or unsupported (B-32).
 func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, error) {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
-	if spec.UseRecordingProxy && s.m != nil {
+	if proxyStr == "" && spec.UseRecordingProxy && s.m != nil {
 		if addr := s.m.ProxyAddr(); addr != "" {
 			if strings.Contains(addr, "://") {
 				proxyStr = addr
@@ -706,6 +857,65 @@ func renderTemplate(tmpl string, params map[string]any, quote func(string) strin
 		}
 		sb.WriteString(quote(valToStr(v)))
 		i += end + 1
+	}
+	return sb.String()
+}
+
+// isPlaceholderKey reports whether s is a valid HTTP template parameter name
+// (ASCII identifier: starts with letter or '_', followed by letters, digits,
+// '_', or '-'). Used by renderHTTPTemplate so omitted optional placeholders
+// like {method}/{body}/{cookie}/{proxy} collapse to "" while JSON object
+// literals like {"flag":"{flag}"} or {} remain untouched.
+func isPlaceholderKey(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+		} else if !isLetter && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// renderHTTPTemplate renders {name} placeholders for HTTP custom-tool fields
+// (method, url, headers, body, proxy) in a single pass with no rescanning of
+// inserted values. Unlike renderTemplate, an omitted optional placeholder whose
+// name is a valid identifier resolves to "" rather than leaking literal "{name}"
+// tokens onto the wire.
+func renderHTTPTemplate(tmpl string, params map[string]any) string {
+	var sb strings.Builder
+	sb.Grow(len(tmpl))
+	for i := 0; i < len(tmpl); {
+		if tmpl[i] != '{' {
+			sb.WriteByte(tmpl[i])
+			i++
+			continue
+		}
+		end := strings.IndexByte(tmpl[i:], '}')
+		if end < 0 {
+			sb.WriteString(tmpl[i:])
+			break
+		}
+		name := tmpl[i+1 : i+end]
+		if v, ok := params[name]; ok {
+			sb.WriteString(valToStr(v))
+			i += end + 1
+			continue
+		}
+		if isPlaceholderKey(name) {
+			i += end + 1
+			continue
+		}
+		sb.WriteByte(tmpl[i])
+		i++
 	}
 	return sb.String()
 }

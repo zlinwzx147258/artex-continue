@@ -167,6 +167,15 @@ const (
 	// one clock value (see record). It is deliberately far larger than any burst a
 	// single millisecond of recording can produce.
 	seqSpace = 1000000
+	// recQueueCap bounds the async MITM recording queue between sink.Response and
+	// the background SQLite writer goroutine so slow SQLite writes (such as
+	// startup/post-delete FTS5 optimize holding wmu) never stall proxy replies.
+	recQueueCap = 1024
+	// recDropLogInterval throttles warning logs when the async queue saturates.
+	recDropLogInterval = 30 * time.Second
+	// recIdleWaitMax caps how long read queries wait for queued async recordings
+	// to flush when no background reclamation is active.
+	recIdleWaitMax = 200 * time.Millisecond
 )
 
 // TrafficSearchDescription is persisted into the tool catalog for new and
@@ -206,6 +215,14 @@ type Traffic struct {
 	// stopping() treats as "not closing".
 	closed    chan struct{}
 	closeOnce sync.Once
+	// Async recording pipeline: sink.Response snapshots completed flows into
+	// recCh for a single background writer goroutine (recWG) so live MITM proxy
+	// responses never block on wmu while FTS5 optimize/reclaim or deletes run.
+	recCh       chan recordSnap
+	recWG       sync.WaitGroup
+	pendingRec  atomic.Int64
+	droppedRec  atomic.Int64
+	lastDropLog atomic.Int64 // UnixNano of the last queue-full drop warning
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
@@ -244,7 +261,13 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{})}
+	t := &Traffic{
+		dir:    dir,
+		addr:   addr,
+		db:     db,
+		closed: make(chan struct{}),
+		recCh:  make(chan recordSnap, recQueueCap),
+	}
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
@@ -297,6 +320,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	})
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
+	t.startRecLoop()
 	// Started here rather than in initIndex so a failure to build the proxy does
 	// not leave a reclamation running against a store that is about to be dropped.
 	t.reconcileStartupState()
@@ -609,6 +633,7 @@ func (t *Traffic) Close() error {
 		}
 	}
 	t.reaping.Wait()
+	t.recWG.Wait()
 	// Drain any record() that passed stopping() before Close() ran.
 	t.wmu.Lock()
 	t.wmu.Unlock()
@@ -658,10 +683,10 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
-	if f.Request == nil || f.Response == nil {
+	if f == nil || f.Request == nil || f.Request.URL == nil || f.Response == nil {
 		return
 	}
-	s.t.record(f)
+	s.t.enqueueRecord(f)
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
@@ -698,10 +723,156 @@ func proxyCausedErr(err error) bool {
 	return false
 }
 
-// record persists one exchange entirely in SQLite: metadata, bodies and the
-// full-text index. Nothing is written to a per-request directory — only bodies
-// above maxInlineBody spill to the content-addressed blob store.
+// recordSnap holds an immutable deep-copied snapshot of one completed MITM
+// exchange so go-mitmproxy can finish and release *mproxy.Flow immediately
+// while SQLite persistence runs asynchronously off the proxy hot path.
+type recordSnap struct {
+	host       string
+	method     string
+	tmpl       string
+	url        string
+	reqHead    string
+	respHead   string
+	ct         string
+	reqCT      string
+	status     int
+	reqBody    []byte
+	respBody   []byte
+	capturedAt time.Time
+}
+
+func cloneBytes(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	return cp
+}
+
+func snapshotFlow(f *mproxy.Flow) recordSnap {
+	host := f.Request.URL.Hostname()
+	method := f.Request.Method
+	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
+	ct := f.Response.Header.Get("Content-Type")
+	reqCT := f.Request.Header.Get("Content-Type")
+	rawURL := f.Request.URL.String()
+	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
+	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
+	return recordSnap{
+		host:       host,
+		method:     method,
+		tmpl:       tmpl,
+		url:        rawURL,
+		reqHead:    reqHead,
+		respHead:   respHead,
+		ct:         ct,
+		reqCT:      reqCT,
+		status:     f.Response.StatusCode,
+		reqBody:    cloneBytes(f.Request.Body),
+		respBody:   cloneBytes(f.Response.Body),
+		capturedAt: time.Now(),
+	}
+}
+
+func (t *Traffic) startRecLoop() {
+	if t.recCh == nil {
+		return
+	}
+	t.recWG.Add(1)
+	go t.recLoop()
+}
+
+func (t *Traffic) recLoop() {
+	defer t.recWG.Done()
+	defer panicsafe.Recover("traffic")
+	for {
+		// Prioritize shutdown so Close() finishes promptly without draining queued
+		// snapshots or contending on wmu.
+		select {
+		case <-t.closed:
+			return
+		default:
+		}
+		select {
+		case <-t.closed:
+			return
+		case snap := <-t.recCh:
+			t.processRecordSnap(snap)
+		}
+	}
+}
+
+func (t *Traffic) processRecordSnap(snap recordSnap) {
+	defer t.pendingRec.Add(-1)
+	defer panicsafe.Recover("traffic")
+	t.recordSnap(snap)
+}
+
+func (t *Traffic) enqueueRecord(f *mproxy.Flow) {
+	if t == nil || t.stopping() || f == nil || f.Request == nil || f.Request.URL == nil || f.Response == nil {
+		return
+	}
+	snap := snapshotFlow(f)
+	if t.recCh == nil {
+		// Fallback for hand-constructed Traffic structs in unit tests.
+		t.recordSnap(snap)
+		return
+	}
+	t.pendingRec.Add(1)
+	select {
+	case t.recCh <- snap:
+		return
+	default:
+		t.pendingRec.Add(-1)
+		dropped := t.droppedRec.Add(1)
+		t.logDroppedRecord(dropped)
+	}
+}
+
+func (t *Traffic) logDroppedRecord(totalDropped int64) {
+	now := time.Now().UnixNano()
+	last := t.lastDropLog.Load()
+	if last != 0 && time.Duration(now-last) < recDropLogInterval {
+		return
+	}
+	if t.lastDropLog.CompareAndSwap(last, now) {
+		log.Printf("[traffic] 异步录制队列已满（容量 %d），已丢弃 %d 条抓包记录以避免阻塞代理响应", cap(t.recCh), totalDropped)
+	}
+}
+
+// waitRecordsIdle briefly waits for queued async proxy recordings to flush into
+// SQLite so callers querying immediately after a proxied HTTP request observe
+// deterministic results, while never stalling reads during background reclaim.
+func (t *Traffic) waitRecordsIdle(maxWait time.Duration) {
+	if t == nil || maxWait <= 0 || t.reclaiming.Load() || t.stopping() || t.pendingRec.Load() <= 0 {
+		return
+	}
+	deadline := time.Now().Add(maxWait)
+	for t.pendingRec.Load() > 0 && !t.reclaiming.Load() && !t.stopping() {
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// record persists one exchange synchronously in SQLite: metadata, bodies and
+// the full-text index. Nothing is written to a per-request directory — only
+// bodies above maxInlineBody spill to the content-addressed blob store.
+// Direct callers (including unit tests) remain synchronous; live MITM traffic
+// enters through enqueueRecord so proxy responses never block on wmu.
 func (t *Traffic) record(f *mproxy.Flow) {
+	if f == nil || f.Request == nil || f.Request.URL == nil || f.Response == nil {
+		return
+	}
+	if t.stopping() {
+		return
+	}
+	t.recordSnap(snapshotFlow(f))
+}
+
+func (t *Traffic) recordSnap(snap recordSnap) {
 	if t.stopping() {
 		return
 	}
@@ -712,11 +883,11 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	if t.stopping() {
 		return
 	}
-	host := f.Request.URL.Hostname()
-	method := f.Request.Method
-	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
 	n := t.seq.Add(1)
-	now := time.Now()
+	now := snap.capturedAt
+	if now.IsZero() {
+		now = time.Now()
+	}
 	// id = capture millisecond + the sequence inside that millisecond. The earlier
 	// second + seq%10000 scheme repeated an id whenever the process restarted within
 	// one second or a single second carried more than 10k captures, and this insert
@@ -727,18 +898,14 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	// a millisecond value still orders after every legacy second-based id.
 	id := fmt.Sprintf("%d-%06d", now.UnixMilli(), n%seqSpace)
 
-	ct := f.Response.Header.Get("Content-Type")
-	url := f.Request.URL.String()
-	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
-	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
-	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
-	respB := t.spill(f.Response.Body, ct)
+	reqB := t.spill(snap.reqBody, snap.reqCT)
+	respB := t.spill(snap.respBody, snap.ct)
 
 	tx, err := t.db.Begin()
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（开启事务）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（开启事务）：%v", snap.url, err)
 		return
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
@@ -747,22 +914,22 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	// row whose bodies still live in the old on-disk tree (see Get).
 	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
-		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
-		len(f.Request.Body), len(f.Response.Body))
+		id, now.Unix(), snap.host, snap.method, snap.tmpl, snap.url, snap.status, snap.ct,
+		len(snap.reqBody), len(snap.respBody))
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（写索引）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（写索引）：%v", snap.url, err)
 		return
 	}
 	rowid, err := res.LastInsertId()
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", snap.url, err)
 		return
 	}
 
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`,
-		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
-		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", url, err)
+		id, snap.reqHead, reqB.inline, nullIfEmpty(reqB.hash), snap.respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
+		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", snap.url, err)
 		return
 	}
 
@@ -771,7 +938,7 @@ VALUES(?,?,?,?,?,?,?)`,
 			continue
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, id); err != nil {
-			log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", url, err)
+			log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", snap.url, err)
 			return
 		}
 	}
@@ -779,15 +946,15 @@ VALUES(?,?,?,?,?,?,?)`,
 	if t.fts {
 		// The index is fed from memory, so a body that spilled to _blobs is still
 		// fully searchable even though only its preview is stored inline.
-		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
+		idx := strings.Join([]string{snap.url, snap.reqHead, reqB.index, snap.respHead, respB.index}, "\n")
 		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
-			log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", url, err)
+			log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", snap.url, err)
 			return
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
+		log.Printf("[traffic] 记录 %s 失败（提交）：%v", snap.url, err)
 	}
 }
 
@@ -1078,6 +1245,7 @@ type ExchangeMeta struct {
 
 // Search returns paged exchange metadata (never bodies).
 func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
+	t.waitRecordsIdle(recIdleWaitMax)
 	if size <= 0 || size > 500 {
 		size = 100
 	}
@@ -1171,6 +1339,7 @@ func statusFilter(s string) (cond string, args []any, ok bool) {
 // Also returns the total number of rows matching the filter (for the UI's
 // pagination). Bodies are never included in the rows.
 func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total int, err error) {
+	t.waitRecordsIdle(recIdleWaitMax)
 	if size <= 0 || size > 500 {
 		size = 100
 	}
@@ -1262,6 +1431,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 // path and are read from the legacy on-disk tree instead, so history stays
 // readable without being migrated.
 func (t *Traffic) Get(id string) (req, resp string, err error) {
+	t.waitRecordsIdle(recIdleWaitMax)
 	var reqHead, respHead string
 	var reqBody, respBody []byte
 	var reqBlob, respBlob sql.NullString
@@ -1311,6 +1481,7 @@ type HostCount struct {
 // Hosts returns distinct recorded hosts with exchange counts, most recent
 // activity first — powers the page's target picker.
 func (t *Traffic) Hosts() ([]HostCount, error) {
+	t.waitRecordsIdle(recIdleWaitMax)
 	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
 	if err != nil {
 		return nil, err
@@ -1330,6 +1501,7 @@ func (t *Traffic) Hosts() ([]HostCount, error) {
 
 // Count returns total recorded exchanges.
 func (t *Traffic) Count() (int, error) {
+	t.waitRecordsIdle(recIdleWaitMax)
 	var n int
 	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n)
 	return n, err
@@ -2324,6 +2496,7 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 // substring. Default page size is intentionally small (3) to keep tool results
 // lightweight and capped at 10; page is 0-based (page*limit offset).
 func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
+	t.waitRecordsIdle(recIdleWaitMax)
 	if limit <= 0 {
 		limit = 3
 	}
