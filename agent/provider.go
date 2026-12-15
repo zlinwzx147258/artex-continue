@@ -557,6 +557,14 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 
 func quotaAwareHTTPClientWithNoProxy(proxy, sessionHeaderKey, noProxy string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// F409: Go's http.DefaultTransport leaves MaxIdleConnsPerHost at 2, which
+	// causes high-concurrency agent fleets (e.g. 20–50 parallel workers hitting
+	// one LLM gateway) to tear down and re-dial fresh TCP/TLS connections on
+	// almost every turn — breaking L4/proxy keep-alive affinity and scattering
+	// turns across cold KV-cache replicas.
+	transport.MaxIdleConns = 256
+	transport.MaxIdleConnsPerHost = 128
+	transport.IdleConnTimeout = 90 * time.Second
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" || traffic.IsDirectSentinel(proxy) {
 		transport.Proxy = nil // 留空或 "direct"=严格直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量

@@ -33,6 +33,7 @@ type orReq struct {
 	MaxOutputTokens int           `json:"max_output_tokens,omitempty"`
 	Reasoning       *orReasoning  `json:"reasoning,omitempty"`
 	Temperature     *float64      `json:"temperature,omitempty"`
+	PromptCacheKey  string        `json:"prompt_cache_key,omitempty"`
 	Stream          bool          `json:"stream"`
 	Store           bool          `json:"store"`
 }
@@ -100,13 +101,20 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 }
 
 // buildBodyCtx is buildBody with the run's context, where F370's turn images live
-// (turnimages.go). Same gate as the other two adapters, so a vision verdict does not
-// depend on the wire format.
+// (turnimages.go) and F409's prompt_cache_key lives (prompt_cache_key.go). Same
+// gate as the other two adapters, so a vision verdict does not depend on the wire
+// format.
 func (p *openaiResponsesProvider) buildBodyCtx(ctx context.Context, req CompletionRequest, stream bool) ([]byte, attachOutcome, error) {
+	b, _, attach, err := p.buildBodyWithCacheKey(ctx, req, stream, false)
+	return b, attach, err
+}
+
+func (p *openaiResponsesProvider) buildBodyWithCacheKey(ctx context.Context, req CompletionRequest, stream, omitCacheKey bool) ([]byte, bool, attachOutcome, error) {
 	// F370: pixels travel with the message, gated by the vision capability registry.
 	// An unsupported model gets a text notice instead, so the request is one it can
 	// actually answer.
 	turnMsgs, attach := applyTurnImages(ctx, p.cfg, req.Messages)
+	cacheKey := resolvePromptCacheKey(ctx, p.cfg, omitCacheKey)
 	body := orReq{
 		Model:        p.cfg.Model,
 		Instructions: joinSystem(req.System),
@@ -115,6 +123,7 @@ func (p *openaiResponsesProvider) buildBodyCtx(ctx context.Context, req Completi
 		Input:           toResponsesInput(BudgetImages(turnMsgs)),
 		MaxOutputTokens: req.MaxTokens,
 		Temperature:     req.Temperature,
+		PromptCacheKey:  cacheKey,
 		Stream:          stream,
 		Store:           false, // stateless: full history sent each call
 	}
@@ -131,7 +140,7 @@ func (p *openaiResponsesProvider) buildBodyCtx(ctx context.Context, req Completi
 		body.Tools = append(body.Tools, orTool{Type: "function", Name: t.Name, Description: t.Description, Parameters: t.InputSchema})
 	}
 	b, err := json.Marshal(body)
-	return b, attach, err
+	return b, cacheKey != "", attach, err
 }
 
 // toResponsesInput flattens neutral messages into Responses input items: text
@@ -150,6 +159,24 @@ func (p *openaiResponsesProvider) buildBodyCtx(ctx context.Context, req Completi
 func toResponsesInput(msgs []Message) []orInputItem {
 	var out []orInputItem
 	for _, m := range msgs {
+		// F409 (parity with F405 openai.go): Fold pure-text mid-loop
+		// harness-injected RoleUser messages (TodoReminder, SkillInvocation,
+		// task notifications, Settlement prompts) onto the immediately
+		// preceding function_call_output instead of emitting a standalone
+		// role:"user" item. DeepSeek thinking models behind /v1/responses
+		// gateways strip prior reasoning across new user turns, invalidating
+		// the KV prefix cache back to Turn 1. Real human turns and messages
+		// carrying images or tool blocks are never folded.
+		if IsHarnessInjected(m) && len(out) > 0 && out[len(out)-1].Type == "function_call_output" {
+			if s := m.Text(); s != "" {
+				if out[len(out)-1].Output != "" {
+					out[len(out)-1].Output += "\n\n" + s
+				} else {
+					out[len(out)-1].Output = s
+				}
+			}
+			continue
+		}
 		role := string(m.Role)
 		var text strings.Builder
 		// parts is the ordered content of the message being accumulated: text
@@ -238,7 +265,7 @@ func (p *openaiResponsesProvider) setHeaders(r *http.Request) {
 
 func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
 	return func(yield func(StreamEvent, error) bool) {
-		body, attach, err := p.buildBodyCtx(ctx, req, true)
+		body, sentCacheKey, attach, err := p.buildBodyWithCacheKey(ctx, req, true, false)
 		if err != nil {
 			yield(StreamEvent{}, err)
 			return
@@ -246,7 +273,10 @@ func (p *openaiResponsesProvider) Stream(ctx context.Context, req CompletionRequ
 		// F370: pixels this attempt carried, so a failure is attributed to vision
 		// only when pixels were actually involved.
 		attached := attach.Attached
-		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/responses", body, func(r *http.Request) {
+		resp, _, err := sendWithPromptCacheKeyFallback(ctx, p.cfg, p.cfg.BaseURL+"/responses", body, sentCacheKey, func() ([]byte, error) {
+			b, _, _, berr := p.buildBodyWithCacheKey(ctx, req, true, true)
+			return b, berr
+		}, func(r *http.Request) {
 			p.setHeaders(r)
 			r.Header.Set("accept", "text/event-stream")
 		}, "openai-responses")
@@ -393,12 +423,15 @@ func parseResponsesFrame(event, data string) (StreamEvent, bool, error) {
 // ---- non-streaming ----
 
 func (p *openaiResponsesProvider) Complete(ctx context.Context, req CompletionRequest) (Message, string, Usage, error) {
-	body, attach, err := p.buildBodyCtx(ctx, req, false)
+	body, sentCacheKey, attach, err := p.buildBodyWithCacheKey(ctx, req, false, false)
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}
 	attached := attach.Attached
-	resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/responses", body, func(r *http.Request) {
+	resp, _, err := sendWithPromptCacheKeyFallback(ctx, p.cfg, p.cfg.BaseURL+"/responses", body, sentCacheKey, func() ([]byte, error) {
+		b, _, _, berr := p.buildBodyWithCacheKey(ctx, req, false, true)
+		return b, berr
+	}, func(r *http.Request) {
 		p.setHeaders(r)
 		r.Header.Set("accept", "application/json")
 	}, "openai-responses")
@@ -455,21 +488,27 @@ func (e *orError) text() string {
 }
 
 type orUsage struct {
-	InputTokens        int `json:"input_tokens"`
-	OutputTokens       int `json:"output_tokens"`
-	InputTokensDetails struct {
+	InputTokens          int `json:"input_tokens"`
+	OutputTokens         int `json:"output_tokens"`
+	PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+	InputTokensDetails   struct {
 		CachedTokens int `json:"cached_tokens"`
 	} `json:"input_tokens_details"`
 }
 
 // norm maps Responses usage to the canonical Usage. InputTokens already counts
 // the full input including cached tokens (OpenAI semantics); CacheReadTokens is
-// the cached subset.
+// the cached subset. Falls back to DeepSeek's top-level prompt_cache_hit_tokens
+// when input_tokens_details.cached_tokens is zero (F409, parity with openai.go).
 func (u orUsage) norm() Usage {
+	cached := u.InputTokensDetails.CachedTokens
+	if cached == 0 && u.PromptCacheHitTokens > 0 {
+		cached = u.PromptCacheHitTokens
+	}
 	return Usage{
 		InputTokens:     u.InputTokens,
 		OutputTokens:    u.OutputTokens,
-		CacheReadTokens: u.InputTokensDetails.CachedTokens,
+		CacheReadTokens: cached,
 	}
 }
 

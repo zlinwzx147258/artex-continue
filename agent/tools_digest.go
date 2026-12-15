@@ -154,6 +154,11 @@ func degradedDigestEntry(id int64, body string, err error) map[string]any {
 // burying them at the tail (freshness 0) is exactly how a read failure used to get
 // truncated out of the only exit for folded cold nodes — leaving the model a bare
 // id it has no reason to expand.
+//
+// F409: After selecting the top-`cap` freshest normal digests, those kept normal
+// digests are emitted in ascending id order (oldest → newest) so creating a new
+// digest appends at the tail instead of prepending at index 0 and invalidating
+// all earlier digests in the LLM KV prefix cache.
 func selectColdDigests(items []digestItem, cap int) (shown []map[string]any, moreIDs []int64) {
 	sort.SliceStable(items, func(i, j int) bool {
 		if items[i].degraded != items[j].degraded {
@@ -161,18 +166,23 @@ func selectColdDigests(items []digestItem, cap int) (shown []map[string]any, mor
 		}
 		return items[i].freshness > items[j].freshness
 	})
-	kept := 0
+	var keptNormal []digestItem
 	for _, it := range items {
 		if it.degraded {
 			shown = append(shown, it.entry)
 			continue
 		}
-		if kept < cap {
-			kept++
-			shown = append(shown, it.entry)
+		if len(keptNormal) < cap {
+			keptNormal = append(keptNormal, it)
 			continue
 		}
 		moreIDs = append(moreIDs, it.id)
+	}
+	sort.SliceStable(keptNormal, func(i, j int) bool {
+		return keptNormal[i].id < keptNormal[j].id
+	})
+	for _, it := range keptNormal {
+		shown = append(shown, it.entry)
 	}
 	return shown, moreIDs
 }

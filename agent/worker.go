@@ -667,13 +667,18 @@ func marshalStableWorkerAssets(assets []*db.Asset) ([]byte, error) {
 	return json.Marshal(items)
 }
 
-// buildWorkerSystem assembles the worker's SystemPrompt in strict prefix-cache
-// stability order:
-//  1. Task-shared static prefix: role body + traffic note + static artifact spec +
-//     taskAttachmentSpec + task constraints + FindingGuidance + <available-deferred-tools>
-//  2. Per-intent dynamic tail (after DynamicBoundary): runDir + intent mandate +
-//     canonicalized target assets + launch instruction.
-func buildWorkerSystem(general bool, proxyAddr, caCert, dataDir, runDir, constraints string, intent *db.Node, assets []*db.Asset, def DeferredInfo) ([]string, int) {
+// buildWorkerSystem assembles the worker's 100% task-shared static SystemPrompt:
+// role body + traffic note + static artifact spec + taskAttachmentSpec + task
+// constraints + FindingGuidance + <available-deferred-tools>.
+//
+// F409: Per-intent fields (runDir, intent mandate, target assets) are NO LONGER
+// embedded inside SystemPrompt — on OpenAI Responses / DeepSeek wire templates
+// `instructions` precedes `tools` (~9.5K tokens) and `input[0]` (`graph_overview`,
+// ~10K tokens), so any per-intent divergence inside `instructions` invalidated
+// ~20K shared tokens on every new worker's Turn 1. Those per-intent fields now
+// ride at the tail of `input[0]` (see buildWorkerIntentMandate) AND in
+// compaction.Config.PinnedContext so AutoCompact still preserves them verbatim.
+func buildWorkerSystem(general bool, proxyAddr, caCert, dataDir, constraints string, def DeferredInfo) ([]string, int) {
 	var staticSys string
 	if general {
 		staticSys = generalWorkerStaticSystem(dataDir)
@@ -683,21 +688,51 @@ func buildWorkerSystem(general bool, proxyAddr, caCert, dataDir, runDir, constra
 	if constraints != "" {
 		staticSys += constraints
 	}
-	var perIntentTail string
-	if general {
-		perIntentTail = generalWorkerRunDirSpec(runDir) +
-			renderGeneralIntentTask(intent) +
-			"\n\n开始执行上面这条子任务工作流：专注完成它，落盘产物并通过 record_deliverable / record_fact 写回后停止。"
-	} else {
-		perIntentTail = workerRunDirSpec(runDir) + renderIntentTask(intent)
-		if len(assets) > 0 {
-			if b, err := marshalStableWorkerAssets(assets); err == nil {
-				perIntentTail += "\n\n本意图 asset_ids 对应的目标资产：\n" + string(b)
-			}
-		}
-		perIntentTail += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
+	system, boundary := deferredSystem(staticSys, def)
+	if boundary == 0 && len(system) > 0 {
+		boundary = len(system)
 	}
-	return deferredSystemWithSuffix(staticSys, perIntentTail, def)
+	return system, boundary
+}
+
+// buildWorkerIntentMandate renders the per-intent assignment block (runDir +
+// intent payload + canonicalized target assets + launch instruction) appended
+// at the tail of the worker's launch USER message (after the shared
+// graph_overview prefix) and pinned in compaction.Config.PinnedContext (F409).
+func buildWorkerIntentMandate(general bool, runDir string, intent *db.Node, assets []*db.Asset) string {
+	if general {
+		return strings.TrimLeft(
+			generalWorkerRunDirSpec(runDir)+
+				renderGeneralIntentTask(intent)+
+				"\n\n开始执行上面这条子任务工作流：专注完成它，落盘产物并通过 record_deliverable / record_fact 写回后停止。",
+			"\n",
+		)
+	}
+	mandate := workerRunDirSpec(runDir) + renderIntentTask(intent)
+	if len(assets) > 0 {
+		if b, err := marshalStableWorkerAssets(assets); err == nil {
+			mandate += "\n\n本意图 asset_ids 对应的目标资产：\n" + string(b)
+		}
+	}
+	mandate += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
+	return strings.TrimLeft(mandate, "\n")
+}
+
+// hasWorkerIntentInHistory reports whether the active post-compaction API view
+// of a resumed worker transcript already contains this intent's mandate block
+// (F409 backward compatibility when resuming pre-F409 transcripts that carried
+// the intent in SystemPrompt).
+func hasWorkerIntentInHistory(msgs []llm.Message, intentID int64) bool {
+	if intentID <= 0 || len(msgs) == 0 {
+		return false
+	}
+	needle := fmt.Sprintf("意图 id: %d", intentID)
+	for _, m := range llm.MessagesForAPI(msgs) {
+		if m.Role == llm.RoleUser && strings.Contains(m.Text(), needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -848,7 +883,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	system, boundary := buildWorkerSystem(general, w.proxyAddr, w.proxyCACert, w.workDir, runDir, constraints, intent, targetAssets, def)
+	system, boundary := buildWorkerSystem(general, w.proxyAddr, w.proxyCACert, w.workDir, constraints, def)
+	mandate := buildWorkerIntentMandate(general, runDir, intent, targetAssets)
+	compCfg := compactionConfig(w.compactionWindow())
+	compCfg.PinnedContext = mandate
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
@@ -886,10 +924,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
 		// full output preserved on disk. 截断上限用 SDK 默认(30000 字符)。
 		ToolOutputDir: cmdOutDir(runDir),
-		Compaction:    compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
-		Todos:         actool.NewTodoStore(),                  // 会话级临时待办（TodoWrite），纯规划用，退出即丢
-		NonStreaming:  w.nonStreaming(),                       // 该 profile 选非流式时走 Provider.Complete
-		MaxTokens:     w.maxTokens(),                          // 0 = 不发上限,由服务端默认值决定
+		Compaction:    compCfg,               // long tool-heavy runs stay within the window and preserve mandate verbatim
+		Todos:         actool.NewTodoStore(), // 会话级临时待办（TodoWrite），纯规划用，退出即丢
+		NonStreaming:  w.nonStreaming(),      // 该 profile 选非流式时走 Provider.Complete
+		MaxTokens:     w.maxTokens(),         // 0 = 不发上限,由服务端默认值决定
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
@@ -905,15 +943,20 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			emit(r)
 		}
 	}
-	// 意图 / 启动指令 / 意图锚定资产已随 system prompt 下发（见上方 sysBody 组装）。
-	// 这条启动 user 消息只承载【全局态势 overview】——可降级的了解大局信息，压掉无碍。
-	// overview 罕见地 marshal 失败为空时，回退一句启动词，避免首轮出现空 user 消息。
-	input := overview
+	// F409: SystemPrompt keeps only the 100% task-shared static prefix so every
+	// concurrent worker reuses instructions + tools + graph_overview prefix on
+	// Turn 1. Per-intent mandate (runDir + intent + canonicalized target assets)
+	// sits at the tail of the launch USER message AND in Compaction.PinnedContext.
+	overview = strings.TrimSpace(overview)
+	input := mandate
+	if overview != "" {
+		input = overview + "\n\n" + mandate
+	}
 	if strings.TrimSpace(input) == "" {
 		if general {
-			input = "开始执行 system 里领到的子任务工作流：专注完成它，通过 record_deliverable / record_fact 写回结果后停止。"
+			input = "开始执行子任务工作流：专注完成它，通过 record_deliverable / record_fact 写回结果后停止。"
 		} else {
-			input = "开始执行 system 里领到的意图：只做它、只产生事实、assets、finding、做完即停。"
+			input = "开始执行意图：只做它、只产生事实、assets、finding、做完即停。"
 		}
 	}
 
@@ -929,6 +972,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// session exists the worker continues from where it left off instead of
 	// restarting from scratch.
 	alreadyRecorded := false
+	needLegacyMandate := false
 	if w.tx != nil {
 		// 观测:同 mainagent —— 读失败此前被丢弃,损坏的 transcript 会让 worker 静默
 		// 从零重跑(看似「重复劳动/上下文丢失」)。补日志,语义不变。
@@ -937,11 +981,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				explorationID(ts), intent.ID, opts.SessionID, resumeErr)
 		}
 		alreadyRecorded = requestID != "" && hasWorkerChatMessage(s.Messages(), requestID)
-		if len(s.Messages()) > 0 && message == "" {
+		if len(s.Messages()) > 0 {
 			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
-			input = "继续执行。"
-		} else if len(s.Messages()) > 0 {
-			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+			needLegacyMandate = mandate != "" && !hasWorkerIntentInHistory(s.Messages(), intent.ID)
+			if message == "" {
+				input = "继续执行。"
+			}
 		}
 	}
 	if message != "" {
@@ -954,6 +999,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			input += "\n\n" + workerChatMarker(requestID) + "\n【人工对话输入的新意图】\n" + message +
 				"\n\n请优先执行这条人工输入。"
 		}
+	}
+	if needLegacyMandate {
+		input += "\n\n" + mandate
 	}
 
 	// Budgets + settlement are owned by the SDK (MaxTurns/MaxDuration + Settlement):

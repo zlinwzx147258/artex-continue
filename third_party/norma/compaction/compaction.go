@@ -49,6 +49,12 @@ type Config struct {
 	// matching Claude Code's time-based microcompact gate; F405). Negative
 	// disables idle-triggered MicroCompact so only emergency relief runs.
 	CacheIdleTTL time.Duration
+	// PinnedContext, when non-empty, is appended verbatim to the post-boundary
+	// continuation summary produced by AutoCompact (F409). This lets hosts keep
+	// per-worker intent mandates out of the shared static SystemPrompt for
+	// cross-worker KV prefix cache sharing while still guaranteeing that
+	// compaction can never summarize away the worker's core assignment.
+	PinnedContext string
 }
 
 func (c *Config) defaults() {
@@ -599,8 +605,12 @@ func (c *Compactor) autoCompact(ctx context.Context, msgs []llm.Message, preTok 
 		MessagesSummarized: len(toSummarize),
 		ActiveSkills:       skillNames(reinjected),
 	})
+	summaryBody := compactContinuationPreamble + summary
+	if pinned := strings.TrimSpace(c.cfg.PinnedContext); pinned != "" {
+		summaryBody += "\n\n--- Pinned Task Mandate (verbatim) ---\n" + pinned
+	}
 	summaryMsg := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
-		llm.TextBlock(compactContinuationPreamble + summary),
+		llm.TextBlock(summaryBody),
 	}}
 	// Retain everything before tailStart (non-destructive); insert the new
 	// boundary + summary (+ re-injected skills) just before the preserved recent tail.

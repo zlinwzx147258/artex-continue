@@ -34,14 +34,18 @@ func TestF405ParallelWorkersShareStaticSystemPrefix(t *testing.T) {
 			modeName = "general"
 		}
 		t.Run(modeName, func(t *testing.T) {
-			sys1, b1 := buildWorkerSystem(general, "127.0.0.1:8080", "/ca.pem", "/data", "/data/tasks/7/i101", constraints, intent1, assets1, def)
-			sys2, b2 := buildWorkerSystem(general, "127.0.0.1:8080", "/ca.pem", "/data", "/data/tasks/7/i102", constraints, intent2, assets2, def)
+			sys1, b1 := buildWorkerSystem(general, "127.0.0.1:8080", "/ca.pem", "/data", constraints, def)
+			sys2, b2 := buildWorkerSystem(general, "127.0.0.1:8080", "/ca.pem", "/data", constraints, def)
+			m1 := buildWorkerIntentMandate(general, "/data/tasks/7/i101", intent1, assets1)
+			m2 := buildWorkerIntentMandate(general, "/data/tasks/7/i102", intent2, assets2)
 
+			// F409: Entire worker SystemPrompt is 100% shared static prefix across
+			// parallel workers (no per-intent tail inside instructions before tools).
 			if b1 != 2 || b2 != 2 {
 				t.Fatalf("DynamicBoundary = (%d, %d), want (2, 2) covering static body + deferred tools", b1, b2)
 			}
-			if len(sys1) != 3 || len(sys2) != 3 {
-				t.Fatalf("len(sys) = (%d, %d), want (3, 3)", len(sys1), len(sys2))
+			if len(sys1) != 2 || len(sys2) != 2 {
+				t.Fatalf("len(sys) = (%d, %d), want (2, 2)", len(sys1), len(sys2))
 			}
 			for i := 0; i < b1; i++ {
 				if sys1[i] != sys2[i] {
@@ -51,10 +55,10 @@ func TestF405ParallelWorkersShareStaticSystemPrefix(t *testing.T) {
 
 			flat1 := strings.Join(sys1, "\n\n")
 			flat2 := strings.Join(sys2, "\n\n")
-			sharedPrefix := strings.Join(sys1[:b1], "\n\n")
-			if !strings.HasPrefix(flat1, sharedPrefix) || !strings.HasPrefix(flat2, sharedPrefix) {
-				t.Fatal("flattened system prompt does not start with the shared static prefix")
+			if flat1 != flat2 {
+				t.Fatalf("parallel workers' SystemPrompt diverged:\nw1=%q\nw2=%q", flat1, flat2)
 			}
+			sharedPrefix := flat1
 
 			// All task-shared blocks must sit inside the shared prefix, strictly BEFORE per-intent runDir/intent.
 			for _, mustShare := range []string{
@@ -75,12 +79,12 @@ func TestF405ParallelWorkersShareStaticSystemPrefix(t *testing.T) {
 				}
 			}
 
-			// Verify concrete runDir and intent mandate are preserved in the trailing per-intent segment.
-			if !strings.Contains(sys1[2], "/data/tasks/7/i101") || !strings.Contains(sys1[2], "analyze module A") {
-				t.Errorf("worker 1 trailing segment missing runDir or intent: %q", sys1[2])
+			// Verify concrete runDir and intent mandate are preserved in buildWorkerIntentMandate.
+			if !strings.Contains(m1, "/data/tasks/7/i101") || !strings.Contains(m1, "analyze module A") {
+				t.Errorf("worker 1 mandate missing runDir or intent: %q", m1)
 			}
-			if !strings.Contains(sys2[2], "/data/tasks/7/i102") || !strings.Contains(sys2[2], "analyze module B") {
-				t.Errorf("worker 2 trailing segment missing runDir or intent: %q", sys2[2])
+			if !strings.Contains(m2, "/data/tasks/7/i102") || !strings.Contains(m2, "analyze module B") {
+				t.Errorf("worker 2 mandate missing runDir or intent: %q", m2)
 			}
 		})
 	}
@@ -148,19 +152,24 @@ func TestF405WorkerResumeAssetsImmutability(t *testing.T) {
 		LastSeen:     "2026-12-14T12:00:00Z",
 	}
 
-	sysRun1, b1 := buildWorkerSystem(false, "", "", "/data", "/data/tasks/1/i42", "", intent, []*db.Asset{a20Run1, a10Run1}, def)
-	sysResume, b2 := buildWorkerSystem(false, "", "", "/data", "/data/tasks/1/i42", "", intent, []*db.Asset{a10Resume, a20Resume}, def)
+	sysRun1, b1 := buildWorkerSystem(false, "", "", "/data", "", def)
+	sysResume, b2 := buildWorkerSystem(false, "", "", "/data", "", def)
+	mRun1 := buildWorkerIntentMandate(false, "/data/tasks/1/i42", intent, []*db.Asset{a20Run1, a10Run1})
+	mResume := buildWorkerIntentMandate(false, "/data/tasks/1/i42", intent, []*db.Asset{a10Resume, a20Resume})
 
 	if b1 != b2 || len(sysRun1) != len(sysResume) {
 		t.Fatalf("Resume changed system structure: (%d,%d) vs (%d,%d)", len(sysRun1), b1, len(sysResume), b2)
 	}
 	for i := range sysRun1 {
 		if sysRun1[i] != sysResume[i] {
-			t.Fatalf("Worker Resume SystemPrompt[%d] mutated after last_seen/updated_at/order changes:\nrun1:   %s\nresume: %s", i, sysRun1[i], sysResume[i])
+			t.Fatalf("Worker Resume SystemPrompt[%d] mutated:\nrun1:   %s\nresume: %s", i, sysRun1[i], sysResume[i])
 		}
 	}
+	if mRun1 != mResume {
+		t.Fatalf("Worker Resume mandate mutated after last_seen/updated_at/order changes:\nrun1:   %s\nresume: %s", mRun1, mResume)
+	}
 
-	tail := sysRun1[len(sysRun1)-1]
+	tail := mRun1
 	if strings.Contains(tail, "last_seen") || strings.Contains(tail, "updated_at") {
 		t.Fatalf("volatile timestamp fields leaked into worker system prompt: %s", tail)
 	}
@@ -218,10 +227,10 @@ func TestF405GraphOverviewOrderedJSONStability(t *testing.T) {
 			`"hints":`,
 			`"cold_digests":`,
 			`"cold_digests_more":`,
-			`"facts":`,
-			`"recent_facts":`,
 			`"findings_total":`,
 			`"finding_list":`,
+			`"facts":`,
+			`"recent_facts":`,
 			`"done_intents_total":`,
 			`"recent_done_intents":`,
 			`"frontier_open":`,
@@ -282,7 +291,7 @@ func TestF405GraphOverviewOrderedJSONStability(t *testing.T) {
 				t.Fatalf("zero/empty present field %s dropped from overview JSON: %s", want, s)
 			}
 		}
-		wantOrder := []string{`"mode":`, `"task":`, `"related_tasks":`, `"goals":`, `"facts":`, `"deliverables_total":`, `"deliverable_list":`, `"frontier_open":`}
+		wantOrder := []string{`"mode":`, `"task":`, `"related_tasks":`, `"goals":`, `"deliverables_total":`, `"deliverable_list":`, `"facts":`, `"frontier_open":`}
 		prev := -1
 		for _, k := range wantOrder {
 			pos := strings.Index(s, k)

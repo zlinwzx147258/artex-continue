@@ -423,9 +423,15 @@ func TestF403GraphOverviewDualMode(t *testing.T) {
 	if !ok || len(dlist) != 10 {
 		t.Fatalf("deliverable_list len = %d (ok=%v), want 10", len(dlist), ok)
 	}
-	first := dlist[0]
-	if first["title"] != "Deliverable 12" || first["node_id"] != int64(112) || first["from_intent"] != int64(212) {
-		t.Fatalf("latest deliverable entry mismatch: %+v", first)
+	// F409: Selected latest-10 window is emitted in chronological ascending order
+	// (oldest → newest) so additions append at the tail for KV prefix stability.
+	oldest := dlist[0]
+	if oldest["title"] != "Deliverable 3" || oldest["node_id"] != int64(103) || oldest["from_intent"] != int64(203) {
+		t.Fatalf("oldest deliverable in latest-10 window mismatch: %+v", oldest)
+	}
+	latest := dlist[len(dlist)-1]
+	if latest["title"] != "Deliverable 12" || latest["node_id"] != int64(112) || latest["from_intent"] != int64(212) {
+		t.Fatalf("latest deliverable entry mismatch: %+v", latest)
 	}
 	for _, forbidden := range []string{"findings_total", "finding_list", "coverage"} {
 		if _, exists := genData[forbidden]; exists {

@@ -239,6 +239,12 @@ func defaultHTTPClient(proxy string) (*http.Client, error) {
 	// the guard would overwrite the request check — GuardTransport cannot see a
 	// later assignment, because a Transport has one Proxy field.
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	// F409: Scale the per-host keep-alive pool above Go's default of 2 so high-
+	// concurrency agent fleets reuse warm TCP/TLS connections to the LLM gateway
+	// instead of re-dialing every turn and scattering L4 load-balancer affinity.
+	tr.MaxIdleConns = 256
+	tr.MaxIdleConnsPerHost = 128
+	tr.IdleConnTimeout = 90 * time.Second
 	if proxy == "" {
 		tr.Proxy = http.ProxyFromEnvironment
 		return &http.Client{Transport: safedial.GuardTransport(tr, safedial.Posture())}, nil

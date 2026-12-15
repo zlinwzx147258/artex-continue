@@ -404,13 +404,14 @@ func (t *ToolSet) graphOverview() actool.CoreTool {
 
 // graphOverviewOrdered defines the prefix-cache-friendly JSON key order for
 // graph_overview so static task metadata and read-only inherited context always
-// precede append-mostly knowledge, which precedes volatile frontier/counters:
+// precede slow-changing curated knowledge, which precedes fast-changing facts
+// and volatile frontier/counters (F405 + F409):
 //
 //  1. Static task metadata:       mode, task, related_tasks
-//  2. Append-mostly knowledge:    goals, hints, cold_digests, cold_digests_more,
-//     facts, recent_facts, deliverables / findings
-//  3. Volatile frontier/counters: done_intents_total, recent_done_intents,
-//     frontier_open, open_intents, running_intents,
+//  2. Slow-changing / curated:    goals, hints, cold_digests, cold_digests_more,
+//     deliverables / findings
+//  3. Fast-changing facts & frontier: facts, recent_facts, done_intents_total,
+//     recent_done_intents, frontier_open, open_intents, running_intents,
 //     coverage
 //
 // Pointer-to-RawMessage fields preserve exact map-key presence semantics (e.g.,
@@ -421,19 +422,19 @@ type graphOverviewOrdered struct {
 	Task         *json.RawMessage `json:"task,omitempty"`
 	RelatedTasks *json.RawMessage `json:"related_tasks,omitempty"`
 
-	// 2. Append-mostly / slow-changing knowledge
+	// 2. Slow-changing / append-mostly curated knowledge
 	Goals             *json.RawMessage `json:"goals,omitempty"`
 	Hints             *json.RawMessage `json:"hints,omitempty"`
 	ColdDigests       *json.RawMessage `json:"cold_digests,omitempty"`
 	ColdDigestsMore   *json.RawMessage `json:"cold_digests_more,omitempty"`
-	Facts             *json.RawMessage `json:"facts,omitempty"`
-	RecentFacts       *json.RawMessage `json:"recent_facts,omitempty"`
 	DeliverablesTotal *json.RawMessage `json:"deliverables_total,omitempty"`
 	DeliverableList   *json.RawMessage `json:"deliverable_list,omitempty"`
 	FindingsTotal     *json.RawMessage `json:"findings_total,omitempty"`
 	FindingList       *json.RawMessage `json:"finding_list,omitempty"`
 
-	// 3. Volatile frontier, active intents & coverage counters
+	// 3. Fast-changing facts, volatile frontier, active intents & coverage counters
+	Facts             *json.RawMessage `json:"facts,omitempty"`
+	RecentFacts       *json.RawMessage `json:"recent_facts,omitempty"`
 	DoneIntentsTotal  *json.RawMessage `json:"done_intents_total,omitempty"`
 	RecentDoneIntents *json.RawMessage `json:"recent_done_intents,omitempty"`
 	FrontierOpen      *json.RawMessage `json:"frontier_open,omitempty"`
@@ -560,9 +561,12 @@ func (t *ToolSet) graphOverviewData() graphOverviewPayload {
 	factFrom := map[int64]int64{}
 	if t.ts != nil {
 		// goals summary folded in so the planner needn't call list_goals each round.
+		// Reverse to ascending ID order so new goals append at the tail instead of
+		// prepending at index 0 and busting the prefix cache (F409).
 		goals, _ := t.ts.ListByKind(db.KindGoal, 100)
 		gsum := make([]map[string]any, 0, len(goals))
-		for _, g := range goals {
+		for i := len(goals) - 1; i >= 0; i-- {
+			g := goals[i]
 			var p map[string]any
 			_ = json.Unmarshal(g.Payload, &p)
 			gsum = append(gsum, map[string]any{"id": g.ID, "state": g.State, "text": p["text"]})
@@ -570,9 +574,12 @@ func (t *ToolSet) graphOverviewData() graphOverviewPayload {
 		out["goals"] = gsum
 		// hints: 人类/主 agent 通过 add_hint 挂上图的战略提示；folded in so the
 		// planner reads them every round when generating intents (否则只写不读).
+		// Chronological order (id ASC) keeps existing hints byte-stable when new
+		// hints are added (F409).
 		hints, _ := t.ts.ListByKind(db.KindHint, 50)
 		hsum := make([]map[string]any, 0, len(hints))
-		for _, h := range hints {
+		for i := len(hints) - 1; i >= 0; i-- {
+			h := hints[i]
 			var p map[string]any
 			_ = json.Unmarshal(h.Payload, &p)
 			hint := map[string]any{"id": h.ID, "state": h.State, "text": p["text"]}
@@ -662,6 +669,11 @@ func (t *ToolSet) graphOverviewData() graphOverviewPayload {
 				}
 				findingList = append(findingList, m)
 			}
+			// Reverse the selected latest window to ascending ID order so new
+			// findings append at the tail while below cap (F409).
+			for i, j := 0, len(findingList)-1; i < j; i, j = i+1, j-1 {
+				findingList[i], findingList[j] = findingList[j], findingList[i]
+			}
 			out["finding_list"] = findingList
 		}
 		// recent_facts：非折叠事实里最新的一窗（≤N，factNodes 按 id 降序即最新在前）。已折进
@@ -689,6 +701,11 @@ func (t *ToolSet) graphOverviewData() graphOverviewPayload {
 				}
 			}
 			recentFacts = append(recentFacts, m)
+		}
+		// Reverse the selected latest window to ascending ID order so new facts
+		// append at the tail while below cap (F409).
+		for i, j := 0, len(recentFacts)-1; i < j; i, j = i+1, j-1 {
+			recentFacts[i], recentFacts[j] = recentFacts[j], recentFacts[i]
 		}
 		out["recent_facts"] = recentFacts
 		// recent_done_intents：非折叠的已结束意图里最新的一窗（≤N，recentDone 已按 id 降序）。
@@ -755,6 +772,10 @@ func (t *ToolSet) graphOverviewData() graphOverviewPayload {
 			if cnt, err := t.deliverables.CountDeliverablesByTask(ctx, t.taskID); err == nil {
 				deliverablesTotal = cnt
 			}
+		}
+		// Reverse selected latest deliverables to chronological order (append at tail, F409).
+		for i, j := 0, len(deliverableList)-1; i < j; i, j = i+1, j-1 {
+			deliverableList[i], deliverableList[j] = deliverableList[j], deliverableList[i]
 		}
 		out["deliverables_total"] = deliverablesTotal
 		out["deliverable_list"] = deliverableList

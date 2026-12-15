@@ -132,6 +132,7 @@ type oaReq struct {
 	Stop                []string      `json:"stop,omitempty"`
 	Thinking            *oaThinking   `json:"thinking,omitempty"`
 	ReasoningEffort     string        `json:"reasoning_effort,omitempty"`
+	PromptCacheKey      string        `json:"prompt_cache_key,omitempty"`
 	Stream              bool          `json:"stream"`
 	StreamOptions       *oaStreamOpts `json:"stream_options,omitempty"`
 }
@@ -355,9 +356,15 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 }
 
 // buildBodyCtx is buildBody with the run's context, where F370's turn images live
-// (turnimages.go). Sharing the gate with the other two adapters is what keeps a
-// vision verdict from depending on the wire format.
+// (turnimages.go) and F409's prompt_cache_key lives (prompt_cache_key.go). Sharing
+// the gate with the other two adapters is what keeps a vision verdict from
+// depending on the wire format.
 func (p *openaiProvider) buildBodyCtx(ctx context.Context, req CompletionRequest, stream bool) ([]byte, attachOutcome, error) {
+	b, _, attach, err := p.buildBodyWithCacheKey(ctx, req, stream, false)
+	return b, attach, err
+}
+
+func (p *openaiProvider) buildBodyWithCacheKey(ctx context.Context, req CompletionRequest, stream, omitCacheKey bool) ([]byte, bool, attachOutcome, error) {
 	// A non-empty per-request override (req.Thinking) wins over Config.ThinkingType.
 	thinkingType := p.cfg.ThinkingType
 	if req.Thinking != "" {
@@ -389,13 +396,15 @@ func (p *openaiProvider) buildBodyCtx(ctx context.Context, req CompletionRequest
 	turnMsgs, attach := applyTurnImages(ctx, p.cfg, req.Messages)
 	msgs := toOpenAIMessages(joinSystem(req.System), BudgetImages(turnMsgs))
 	msgs = sanitizeOpenAIMessages(msgs, thinking)
+	cacheKey := resolvePromptCacheKey(ctx, p.cfg, omitCacheKey)
 
 	body := oaReq{
-		Model:       p.cfg.Model,
-		Messages:    msgs,
-		Temperature: req.Temperature,
-		Stop:        req.Stop,
-		Stream:      stream,
+		Model:          p.cfg.Model,
+		Messages:       msgs,
+		Temperature:    req.Temperature,
+		Stop:           req.Stop,
+		PromptCacheKey: cacheKey,
+		Stream:         stream,
 	}
 	// The output cap goes into exactly one key. Reasoning models accept only
 	// "max_completion_tokens"; everything else still takes "max_tokens", which
@@ -423,7 +432,7 @@ func (p *openaiProvider) buildBodyCtx(ctx context.Context, req CompletionRequest
 		body.Tools = append(body.Tools, ot)
 	}
 	b, err := json.Marshal(body)
-	return b, attach, err
+	return b, cacheKey != "", attach, err
 }
 
 // emptyResponseRetries is the DEFAULT bound on how many times a completed-but-
@@ -445,7 +454,7 @@ func isEmptyResponseRetryable(stopReason string) bool {
 
 func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
 	return func(yield func(StreamEvent, error) bool) {
-		body, attach, err := p.buildBodyCtx(ctx, req, true)
+		body, sentCacheKey, attach, err := p.buildBodyWithCacheKey(ctx, req, true, false)
 		if err != nil {
 			yield(StreamEvent{}, err)
 			return
@@ -454,11 +463,18 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 		// only when pixels were actually involved.
 		attached := attach.Attached
 		for attempt := 0; ; attempt++ {
-			resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, func(r *http.Request) {
+			resp, usedBody, err := sendWithPromptCacheKeyFallback(ctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, sentCacheKey, func() ([]byte, error) {
+				b, _, _, berr := p.buildBodyWithCacheKey(ctx, req, true, true)
+				return b, berr
+			}, func(r *http.Request) {
 				r.Header.Set("content-type", "application/json")
 				r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
 				r.Header.Set("accept", "text/event-stream")
 			}, "openai")
+			body = usedBody
+			if promptCacheKeyUnsupported(p.cfg) {
+				sentCacheKey = false
+			}
 			if err != nil {
 				noteVisionOutcome(p.cfg, err, attached)
 				yield(StreamEvent{}, err)
@@ -546,17 +562,24 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 // response whose body is an error object (some gateways do this instead of a 4xx)
 // is surfaced as an error rather than an empty completion.
 func (p *openaiProvider) Complete(ctx context.Context, req CompletionRequest) (Message, string, Usage, error) {
-	body, attach, err := p.buildBodyCtx(ctx, req, false)
+	body, sentCacheKey, attach, err := p.buildBodyWithCacheKey(ctx, req, false, false)
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}
 	attached := attach.Attached
 	for attempt := 0; ; attempt++ {
-		resp, err := doStream(ctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, func(r *http.Request) {
+		resp, usedBody, err := sendWithPromptCacheKeyFallback(ctx, p.cfg, p.cfg.BaseURL+"/chat/completions", body, sentCacheKey, func() ([]byte, error) {
+			b, _, _, berr := p.buildBodyWithCacheKey(ctx, req, false, true)
+			return b, berr
+		}, func(r *http.Request) {
 			r.Header.Set("content-type", "application/json")
 			r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
 			r.Header.Set("accept", "application/json")
 		}, "openai")
+		body = usedBody
+		if promptCacheKeyUnsupported(p.cfg) {
+			sentCacheKey = false
+		}
 		if err != nil {
 			noteVisionOutcome(p.cfg, err, attached)
 			return Message{}, "", Usage{}, err
