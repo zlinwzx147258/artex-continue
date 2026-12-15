@@ -31,6 +31,8 @@ import type {
   PromptPackImportItem,
   PromptPackImportResult,
   PromptTemplate,
+  ProxyConfigResponse,
+  ProxyStatus,
   ScopeRow,
   Settings,
   Task,
@@ -3261,6 +3263,78 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg.at(-1) === "side-questions") {
     if (m === "GET") return { items: [], current: null, next_cursor: 0, snapshot: null };
     if (m === "POST") throw new Error("演示模式不支持旁路提问");
+  }
+
+  // ── 网络代理 / Mihomo 控制中心（演示态）──
+  if (seg[0] === "proxy") {
+    const mockStatus: ProxyStatus = {
+      egress_mode: mockSettings.egress_mode ?? "direct",
+      global_proxy: mockSettings.global_proxy ?? "",
+      global_proxy_masked: mockSettings.global_proxy_masked ?? mockSettings.global_proxy ?? "",
+      no_proxy: mockSettings.no_proxy ?? "127.0.0.1,localhost,::1",
+      traffic_capture: Boolean(mockSettings.traffic_capture),
+      mitm_proxy_addr: mockSettings.traffic_capture ? "http://127.0.0.1:8788" : "",
+      effective_worker_proxy: mockSettings.global_proxy ?? "",
+      effective_egress_proxy: mockSettings.global_proxy ?? "",
+      mihomo: {
+        running: Boolean(mockSettings.mihomo_running),
+        version: "v1.19.0",
+        binary_path: "",
+        binary_source: "managed",
+        binary_found: true,
+        mixed_port: mockSettings.mihomo_mixed_port ?? 17890,
+        controller_port: 19090,
+        dns_port: 0,
+        mode: mockSettings.mihomo_mode ?? "rule",
+        mixed_proxy_url: "http://127.0.0.1:17890",
+      },
+      routes: {
+        workers: { via: "direct", target: "" },
+        llm_default: { via: "direct", target: "" },
+        web_search: { via: "direct", target: "" },
+        self_update: { via: "direct", target: "" },
+        mcp_remote: { via: "direct", target: "" },
+        notify: { via: "direct", target: "" },
+        enrich_dns: { via: "direct", target: "" },
+      },
+      conflicts: [],
+    };
+    const mockCfg: ProxyConfigResponse = {
+      egress_mode: mockStatus.egress_mode,
+      global_proxy: mockStatus.global_proxy,
+      global_proxy_masked: mockStatus.global_proxy_masked,
+      no_proxy: mockStatus.no_proxy,
+      mihomo: {
+        enabled: mockStatus.egress_mode === "mihomo",
+        binary_path: "",
+        mixed_port: 17890,
+        controller_port: 19090,
+        dns_port: 0,
+        mode: mockStatus.mihomo.mode,
+        log_level: "warning",
+        allow_lan: false,
+        tun_enabled: false,
+        config_source: "yaml",
+        test_url: "https://www.gstatic.com/generate_204",
+        proxy_workers: true,
+        proxy_llm: Boolean(mockSettings.mihomo_proxy_llm),
+        proxy_web_search: true,
+        proxy_self_update: true,
+        proxy_mcp_remote: false,
+        proxy_notify: false,
+        proxy_enrich_dns: false,
+      },
+    };
+    if (path === "/proxy/status") return mockStatus;
+    if (path === "/proxy/config") return mockCfg;
+    if (path === "/proxy/mihomo/yaml") return m === "GET" ? { yaml: "", config_source: "yaml" } : { ok: true, reloaded: false };
+    if (path === "/proxy/mihomo/proxies") return { groups: [], nodes: [], proxies: {} };
+    if (path === "/proxy/mihomo/connections") return { uploadTotal: 0, downloadTotal: 0, connections: [] };
+    if (path === "/proxy/mihomo/logs") return { logs: [] };
+    if (path === "/proxy/mihomo/start" || path === "/proxy/mihomo/stop" || path === "/proxy/mihomo/restart") {
+      return mockStatus;
+    }
+    return { ok: true };
   }
 
   // ── 写操作兜底：成功但不落库 ──

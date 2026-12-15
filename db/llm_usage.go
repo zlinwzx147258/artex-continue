@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"sort"
 	"strconv"
 	"time"
@@ -286,6 +287,84 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`, taskID)
 			return nil, err
 		}
 		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// WorkerUsage aggregates LLM token spend and cache hit rate for one agent lane
+// (e.g. worker, planner, mainagent, goals, compactor, judge, btw).
+// CacheHitRate is expressed as a percentage in [0, 100] rounded to 1 decimal
+// place (cache_read_tokens / input_tokens * 100, or 0 when input_tokens <= 0).
+type WorkerUsage struct {
+	Worker           string  `json:"worker"`
+	Calls            int     `json:"calls"`
+	InputTokens      int     `json:"input_tokens"`
+	OutputTokens     int     `json:"output_tokens"`
+	CacheReadTokens  int     `json:"cache_read_tokens"`
+	CacheWriteTokens int     `json:"cache_write_tokens"`
+	CacheHitRate     float64 `json:"cache_hit_rate"`
+}
+
+// CacheHitRatePct computes cache hit rate as a percentage in [0, 100] rounded
+// to 1 decimal place (e.g. 98.6 for 98.6%). Returns 0 when inputTokens <= 0.
+func CacheHitRatePct(cacheReadTokens, inputTokens int) float64 {
+	if inputTokens <= 0 || cacheReadTokens <= 0 {
+		return 0
+	}
+	pct := (float64(cacheReadTokens) / float64(inputTokens)) * 100
+	if pct > 100 {
+		pct = 100
+	}
+	return math.Round(pct*10) / 10
+}
+
+// TokenByWorker aggregates a task's LLM token usage and cache hit rate grouped
+// by agent lane (worker), most-used first, from the always-on llm_usage ledger.
+// Uses the same sargable task_id predicate as TokenByModel so idx_llm_usage_model
+// serves the task lookup without a full ledger scan.
+func (d *DB) TokenByWorker(taskID string) ([]WorkerUsage, error) {
+	rows, err := d.Query(`
+SELECT COALESCE(NULLIF(worker,''),'(unknown)') AS lane, COUNT(*) AS calls,
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
+FROM llm_usage
+WHERE task_id = $1 OR ($1 = '' AND task_id IS NULL)
+GROUP BY COALESCE(NULLIF(worker,''),'(unknown)')
+ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, lane ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanWorkerUsageRows(rows)
+}
+
+// UsageByWorker returns global token spend and cache hit rate grouped by agent
+// lane (worker), most-used first, from the live llm_usage ledger.
+func (d *DB) UsageByWorker() ([]WorkerUsage, error) {
+	rows, err := d.Query(`
+SELECT COALESCE(NULLIF(worker,''),'(unknown)') AS lane, COUNT(*) AS calls,
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
+FROM llm_usage
+GROUP BY COALESCE(NULLIF(worker,''),'(unknown)')
+ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, lane ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanWorkerUsageRows(rows)
+}
+
+func scanWorkerUsageRows(rows *sql.Rows) ([]WorkerUsage, error) {
+	out := []WorkerUsage{}
+	for rows.Next() {
+		var w WorkerUsage
+		if err := rows.Scan(&w.Worker, &w.Calls, &w.InputTokens, &w.OutputTokens,
+			&w.CacheReadTokens, &w.CacheWriteTokens); err != nil {
+			return nil, err
+		}
+		w.CacheHitRate = CacheHitRatePct(w.CacheReadTokens, w.InputTokens)
+		out = append(out, w)
 	}
 	return out, rows.Err()
 }

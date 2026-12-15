@@ -2,11 +2,16 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
+  ArrowRightIcon,
   BriefcaseIcon,
   CpuIcon,
   FlaskConicalIcon,
+  GlobeIcon,
   KeyboardIcon,
+  LockIcon,
   RadioTowerIcon,
   SearchIcon,
   ShieldAlertIcon,
@@ -14,6 +19,7 @@ import {
 import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -24,7 +30,8 @@ import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import { setLocalStorageValue } from "@/lib/local-storage.client";
 import { WORK_MODE_STORAGE_KEY } from "@/lib/preferences/preferences-config";
-import type { Settings, TaskMode } from "@/lib/types";
+import { notifyProxyChanged, PROXY_CHANGED_EVENT } from "@/lib/proxy-utils";
+import type { EgressMode, MihomoMode, Settings, TaskMode } from "@/lib/types";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
 import { DiskCard } from "./_components/disk-card";
@@ -41,8 +48,23 @@ export default function SystemSettingsPage() {
   const [tavilyKeyInput, setTavilyKeyInput] = React.useState("");
   const [savingTavilyKey, setSavingTavilyKey] = React.useState(false);
   const [proxyInput, setProxyInput] = React.useState("");
+  const [wsProxyMode, setWsProxyMode] = React.useState<"inherit" | "direct" | "custom">("inherit");
   const [savingProxy, setSavingProxy] = React.useState(false);
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
+  const [globalProxyMasked, setGlobalProxyMasked] = React.useState("");
+  const [egressMode, setEgressMode] = React.useState<EgressMode>("direct");
+  const [mihomoRunning, setMihomoRunning] = React.useState(false);
+  const [mihomoMode, setMihomoMode] = React.useState<MihomoMode>("rule");
+  const [mihomoMixedPort, setMihomoMixedPort] = React.useState(17890);
+  const [mihomoFlags, setMihomoFlags] = React.useState({
+    workers: true,
+    llm: false,
+    webSearch: true,
+    selfUpdate: true,
+    mcpRemote: false,
+    notify: false,
+    enrichDns: false,
+  });
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
@@ -73,12 +95,30 @@ export default function SystemSettingsPage() {
     setBackend(s.web_search_backend || "ddgs");
     setBraveKeySet(!!s.brave_key_set);
     setTavilyKeySet(!!s.tavily_key_set);
+    setEgressMode(s.egress_mode ?? (s.global_proxy?.trim() ? "manual" : "direct"));
+    setGlobalProxyMasked(s.global_proxy_masked ?? "");
+    setMihomoRunning(Boolean(s.mihomo_running));
+    setMihomoMode(s.mihomo_mode ?? "rule");
+    setMihomoMixedPort(s.mihomo_mixed_port ?? 17890);
+    setMihomoFlags({
+      workers: s.mihomo_proxy_workers !== false,
+      llm: Boolean(s.mihomo_proxy_llm),
+      webSearch: s.mihomo_proxy_web_search !== false,
+      selfUpdate: s.mihomo_proxy_self_update !== false,
+      mcpRemote: Boolean(s.mihomo_proxy_mcp_remote),
+      notify: Boolean(s.mihomo_proxy_notify),
+      enrichDns: Boolean(s.mihomo_proxy_enrich_dns),
+    });
+    const rawWsProxy = (s.web_search_proxy ?? "").trim();
+    const resolvedWsMode: "inherit" | "direct" | "custom" =
+      rawWsProxy === "" ? "inherit" : rawWsProxy.toLowerCase() === "direct" ? "direct" : "custom";
+    setWsProxyMode(resolvedWsMode);
     // 受控输入框(代理地址/Python 解释器/并发数)只在**首次加载**时初始化:apply 会在
     // 任意一次保存成功后整体回写,若无条件覆盖,用户在其他输入框里已输入但尚未保存的
     // 内容会被静默改回服务端旧值,看起来就像"输入丢了"。
     if (!inputsInitializedRef.current) {
       inputsInitializedRef.current = true;
-      setProxyInput(s.web_search_proxy ?? "");
+      setProxyInput(resolvedWsMode === "custom" ? rawWsProxy : "");
       setGlobalProxyInput(s.global_proxy ?? "");
       setPyInterp(s.python_interpreter ?? "");
       setWorkers(String(s.workers ?? 3));
@@ -171,8 +211,11 @@ export default function SystemSettingsPage() {
 
   React.useEffect(() => {
     loadSettings();
+    const onProxyChanged = () => loadSettings();
+    window.addEventListener(PROXY_CHANGED_EVENT, onProxyChanged);
     return () => {
       loadSeqRef.current++;
+      window.removeEventListener(PROXY_CHANGED_EVENT, onProxyChanged);
     };
   }, [loadSettings]);
 
@@ -181,7 +224,10 @@ export default function SystemSettingsPage() {
     setSaving(true);
     api
       .setSettings({ traffic_capture: v })
-      .then(apply)
+      .then((s) => {
+        apply(s);
+        notifyProxyChanged();
+      })
       .catch(() => setTrafficCapture(!v)) // revert on failure
       .finally(() => setSaving(false));
   };
@@ -277,13 +323,35 @@ export default function SystemSettingsPage() {
       .finally(() => setSavingTavilyKey(false));
   };
 
-  const saveProxy = () => {
+  const changeWsProxyMode = (next: "inherit" | "direct" | "custom") => {
+    setWsProxyMode(next);
+    if (next === "custom") return;
     setSavingProxy(true);
+    const val = next === "direct" ? "direct" : "";
     api
-      .setSettings({ web_search_proxy: proxyInput.trim() })
+      .setSettings({ web_search_proxy: val })
       .then((s) => {
         apply(s);
-        toast.success(proxyInput.trim() ? "已保存出口代理" : "已清除出口代理（改为直连）");
+        notifyProxyChanged();
+        toast.success(next === "direct" ? "网络搜索代理已设为「强制直连」" : "网络搜索代理已设为「跟随系统出口 / Mihomo」");
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingProxy(false));
+  };
+
+  const saveProxy = () => {
+    const val = proxyInput.trim();
+    if (!val) {
+      toast.error("请输入独立代理 URL，或切换为「跟随系统出口 / 强制直连」");
+      return;
+    }
+    setSavingProxy(true);
+    api
+      .setSettings({ web_search_proxy: val })
+      .then((s) => {
+        apply(s);
+        notifyProxyChanged();
+        toast.success("已保存网络搜索独立代理");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingProxy(false));
@@ -295,7 +363,8 @@ export default function SystemSettingsPage() {
       .setSettings({ global_proxy: globalProxyInput.trim() })
       .then((s) => {
         apply(s);
-        toast.success(globalProxyInput.trim() ? "已保存全局代理" : "已清除全局代理（改为直连）");
+        notifyProxyChanged();
+        toast.success(globalProxyInput.trim() ? "已保存外部代理地址" : "已清除外部代理地址");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingGlobalProxy(false));
@@ -305,10 +374,11 @@ export default function SystemSettingsPage() {
   // proxy + entered key), falling back to saved values server-side. Toasts result.
   const runTest = () => {
     setTesting(true);
+    const effectiveWsProxy = wsProxyMode === "inherit" ? "" : wsProxyMode === "direct" ? "direct" : proxyInput.trim();
     api
       .testWebSearch({
         web_search_backend: backend,
-        web_search_proxy: proxyInput.trim(),
+        web_search_proxy: effectiveWsProxy,
         brave_search_api_key: braveKeyInput,
         tavily_search_api_key: tavilyKeyInput,
       })
@@ -441,42 +511,114 @@ export default function SystemSettingsPage() {
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <RadioTowerIcon className="size-4" />
-              全局代理
-            </CardTitle>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <GlobeIcon className="size-4" />
+                出网代理摘要
+              </CardTitle>
+              {egressMode === "mihomo" ? (
+                <Badge
+                  variant="outline"
+                  className={
+                    mihomoRunning
+                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                  }
+                >
+                  {mihomoRunning ? `Mihomo 内核 · ${mihomoMode.toUpperCase()} · :${mihomoMixedPort}` : "Mihomo 内核（已停止）"}
+                </Badge>
+              ) : egressMode === "manual" ? (
+                <Badge variant="outline" className="border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300">
+                  外部代理
+                </Badge>
+              ) : (
+                <Badge variant="secondary">直连</Badge>
+              )}
+            </div>
             <CardDescription>
-              所有 Agent 的<b>目标流量</b>经此代理出网（隐藏源 IP / 走跳板）。支持 <b>http / https / socks5</b>，可带{" "}
-              <code>user:pass</code> 认证。留空=直连。
-              <br />
-              开启<b>流量捕获</b>时，它作为记录代理的<b>上游</b>（流量仍全量落库，再经此代理出网）；关闭捕获时，直接注入
-              Agent 的 bash / WebFetch 出网。与网络搜索代理、LLM 代理相互独立。
-              <br />
-              <b>提示</b>：socks5 在<b>关闭捕获</b>时依赖各命令行工具对 <code>ALL_PROXY</code> 的支持（curl
-              可用，部分工具可能忽略）； 若主要用 socks5，建议开启流量捕获——此路径由 MITM
-              亲自拨号，工具无感知、稳定生效。
+              全平台出网出口由「网络代理」统一收口管理，涵盖 Worker / 浏览器 MCP / 系统更新 / 资产探测及按需开启的
+              LLM / 搜索 / 通知通道。安全模式开启流量捕获时自动串联为 <code>MITM → 出口代理</code>。
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex flex-col gap-2">
-            <Label htmlFor="global-proxy" className="text-sm font-normal text-muted-foreground">
-              代理地址
-            </Label>
-            <div className="flex items-center gap-2">
-              <Input
-                id="global-proxy"
-                autoComplete="off"
-                placeholder="socks5://user:pass@host:1080 或 http://host:port（留空=直连）"
-                value={globalProxyInput}
-                disabled={!loaded || savingGlobalProxy}
-                onChange={(e) => setGlobalProxyInput(e.target.value)}
-              />
-              <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
-                保存
-              </Button>
+          <CardContent className="flex flex-col gap-3">
+            {/* 通道接管状态徽章 */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { label: "Worker", on: egressMode === "mihomo" ? mihomoFlags.workers : egressMode === "manual" && Boolean(globalProxyMasked) },
+                  { label: "LLM", on: egressMode === "mihomo" && mihomoFlags.llm },
+                  { label: "搜索", on: egressMode === "mihomo" ? mihomoFlags.webSearch : egressMode === "manual" && Boolean(globalProxyMasked) },
+                  { label: "更新", on: egressMode === "mihomo" ? mihomoFlags.selfUpdate : egressMode === "manual" && Boolean(globalProxyMasked) },
+                  { label: "通知", on: egressMode === "mihomo" && mihomoFlags.notify },
+                  { label: "远程 MCP", on: egressMode === "mihomo" && mihomoFlags.mcpRemote },
+                  { label: "DNS", on: egressMode === "mihomo" && mihomoFlags.enrichDns },
+                ] as const
+              ).map((ch) => (
+                <Badge
+                  key={ch.label}
+                  variant="outline"
+                  className={
+                    ch.on
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : "text-muted-foreground"
+                  }
+                >
+                  {ch.label} {ch.on ? "✓" : "直连"}
+                </Badge>
+              ))}
             </div>
-            <p className="text-muted-foreground text-xs">
-              {globalProxyInput.trim() ? "已配置 · 所有目标流量经此代理出网" : "未配置 · 目标流量直连出网"}
-            </p>
+
+            {egressMode === "mihomo" ? (
+              <div className="flex items-start gap-2 rounded-lg border bg-muted/30 p-3 text-muted-foreground text-xs leading-relaxed">
+                <LockIcon className="mt-0.5 size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <div>
+                  当前由 <b>Mihomo 内核托管</b>（<code>127.0.0.1:{mihomoMixedPort}</code>
+                  ），传统外部代理输入框已自动锁定以消除双代理冲突。
+                  {globalProxyMasked && (
+                    <span className="mt-1 block">
+                      （已忽略旧外部代理 <code>{globalProxyMasked}</code>）
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : egressMode === "manual" ? (
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="global-proxy" className="text-sm font-normal text-muted-foreground">
+                  外部代理地址（支持 http / https / socks5 / socks5h）
+                </Label>
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="global-proxy"
+                    autoComplete="off"
+                    className="font-mono text-xs"
+                    placeholder="http://127.0.0.1:7890 或 socks5h://user:pass@host:1080"
+                    value={globalProxyInput}
+                    disabled={!loaded || savingGlobalProxy}
+                    onChange={(e) => setGlobalProxyInput(e.target.value)}
+                  />
+                  <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
+                    保存
+                  </Button>
+                </div>
+                {globalProxyMasked && (
+                  <p className="font-mono text-muted-foreground text-xs">当前已保存：{globalProxyMasked}</p>
+                )}
+              </div>
+            ) : (
+              <p className="rounded-lg border bg-muted/30 p-3 text-muted-foreground text-xs">
+                当前处于<b>直连模式</b>，系统已自动屏蔽宿主机 <code>HTTP_PROXY</code> / <code>ALL_PROXY</code>{" "}
+                环境变量漂移。如需启用 Mihomo 代理内核或配置外部代理，请前往「网络代理」。
+              </p>
+            )}
+
+            <div className="flex justify-end">
+              <Link href="/system/proxy">
+                <Button type="button" variant="outline" size="sm">
+                  前往网络代理配置
+                  <ArrowRightIcon className="size-3.5" />
+                </Button>
+              </Link>
+            </div>
           </CardContent>
         </Card>
 
@@ -614,8 +756,9 @@ export default function SystemSettingsPage() {
                 </p>
                 <p className="text-muted-foreground text-xs leading-relaxed">
                   与其它来源不同，搜索由 <b>DeepSeek 服务端执行</b>：每次搜索会额外消耗一次模型调用（产生 Token
-                  费用），搜索请求<b>不经过上面的出口代理</b>，也<b>不计入流量留痕</b>；返回结果<b>只有标题和链接</b>
-                  （无摘要），需要正文时由 WebFetch 抓取。
+                  费用），且<b>不计入流量留痕</b>；代理路由默认<b>继承当前激活 LLM 配置的代理策略</b>
+                  （受全局 Mihomo「代理 LLM 供应商」或该模型自定义代理控制），除非在下方显式覆盖为「强制直连」或「独立代理
+                  URL」。返回结果<b>只有标题和链接</b>（无摘要），需要正文时由 WebFetch 抓取。
                 </p>
                 <p className="text-muted-foreground text-xs leading-relaxed">
                   是否满足上述条件由你自行确认，系统不做拦截；可用下方「测试搜索」按钮实际跑一次来验证。
@@ -692,25 +835,56 @@ export default function SystemSettingsPage() {
             )}
 
             {webSearch && (
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="ws-proxy" className="text-sm font-normal text-muted-foreground">
-                  出口代理（可选）
-                </Label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id="ws-proxy"
-                    autoComplete="off"
-                    placeholder="http://host:port 或 socks5://host:port（留空=直连）"
-                    value={proxyInput}
+              <div className="flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-4">
+                  <Label htmlFor="ws-proxy-mode" className="text-sm font-normal text-muted-foreground">
+                    出口代理策略
+                  </Label>
+                  <Select
+                    value={wsProxyMode}
                     disabled={!loaded || savingProxy}
-                    onChange={(e) => setProxyInput(e.target.value)}
-                  />
-                  <Button type="button" onClick={saveProxy} disabled={!loaded || savingProxy}>
-                    保存
-                  </Button>
+                    onValueChange={(v) => changeWsProxyMode(v as "inherit" | "direct" | "custom")}
+                  >
+                    <SelectTrigger id="ws-proxy-mode" className="w-60 shrink-0">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="inherit">跟随系统出口 / Mihomo（推荐）</SelectItem>
+                      <SelectItem value="direct">强制直连</SelectItem>
+                      <SelectItem value="custom">独立代理 URL</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </div>
+
+                {wsProxyMode === "custom" && (
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id="ws-proxy"
+                      autoComplete="off"
+                      className="font-mono text-xs"
+                      placeholder="http://host:port 或 socks5h://host:port"
+                      value={proxyInput}
+                      disabled={!loaded || savingProxy}
+                      onChange={(e) => setProxyInput(e.target.value)}
+                    />
+                    <Button type="button" onClick={saveProxy} disabled={!loaded || savingProxy}>
+                      保存
+                    </Button>
+                  </div>
+                )}
+
                 <p className="text-muted-foreground text-xs">
-                  独立出口代理，仅用于访问搜索端点（VPN/SOCKS 等）。与记录流量的 MITM 代理无关；网络不通时经此代理访问。
+                  {wsProxyMode === "inherit"
+                    ? backend === "deepseek"
+                      ? "当前跟随激活 LLM 配置的代理策略（不走 MITM 流量录制）。"
+                      : egressMode === "mihomo" && mihomoFlags.webSearch
+                        ? `当前跟随 Mihomo 内核出口（127.0.0.1:${mihomoMixedPort}），不走 MITM 流量录制。`
+                        : egressMode === "manual" && globalProxyMasked
+                          ? `当前跟随外部系统代理（${globalProxyMasked}），不走 MITM 流量录制。`
+                          : "当前跟随系统出口（直连），可在「网络代理」中统一开启接管。"
+                    : wsProxyMode === "direct"
+                      ? "已强制直连搜索端点，忽略全局代理与 Mihomo 设置。"
+                      : "仅网络搜索使用该独立代理 URL（支持 http/https/socks5/socks5h），优先级高于系统出口。"}
                 </p>
               </div>
             )}

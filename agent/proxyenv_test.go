@@ -6,15 +6,16 @@ import (
 )
 
 func TestProxyEnvEmptyIsNil(t *testing.T) {
-	if env := proxyEnv("", ""); env != nil {
-		t.Fatalf("proxyEnv(\"\", \"\") = %v, want nil (direct)", env)
+	if env := proxyEnv("", "", "", false); env != nil {
+		t.Fatalf("proxyEnv(\"\", \"\", \"\", false) = %v, want nil (direct)", env)
 	}
 }
 
 func TestProxyEnvSetsAllProxyForSocks5(t *testing.T) {
 	// Capture-off egress path: a socks5 proxy, no MITM CA. ALL_PROXY must be set
-	// (curl reads socks5 only from there), and no CA vars should appear.
-	env := proxyEnv("socks5://10.0.0.1:1080", "")
+	// (curl reads socks5 only from there), NO_PROXY must carry loopback defaults,
+	// and no CA vars should appear.
+	env := proxyEnv("socks5://10.0.0.1:1080", "", "", false)
 	has := func(prefix string) bool {
 		for _, e := range env {
 			if strings.HasPrefix(e, prefix) {
@@ -23,7 +24,7 @@ func TestProxyEnvSetsAllProxyForSocks5(t *testing.T) {
 		}
 		return false
 	}
-	for _, want := range []string{"HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=", "all_proxy="} {
+	for _, want := range []string{"HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=", "all_proxy=", "NO_PROXY=127.0.0.1,localhost,::1", "no_proxy=127.0.0.1,localhost,::1"} {
 		if !has(want) {
 			t.Errorf("proxyEnv missing %s: %v", want, env)
 		}
@@ -34,7 +35,7 @@ func TestProxyEnvSetsAllProxyForSocks5(t *testing.T) {
 }
 
 func TestProxyEnvInjectsCAWhenRecording(t *testing.T) {
-	env := proxyEnv("http://127.0.0.1:8788", "/data/ca.pem")
+	env := proxyEnv("http://127.0.0.1:8788", "/data/ca.pem", "", false)
 	has := func(prefix string) bool {
 		for _, e := range env {
 			if strings.HasPrefix(e, prefix) {

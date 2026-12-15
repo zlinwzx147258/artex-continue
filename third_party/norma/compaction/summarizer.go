@@ -20,10 +20,55 @@ const (
 	ptlRetryMarker         = "[earlier conversation truncated for compaction retry]" // PTL_RETRY_MARKER
 )
 
-// summarySystemPrompt is the summarizer's system prompt (== claude-code
-// streamCompactSummary fallback path). Thinking is disabled and no tools are
-// offered; the no-tools guardrails live in the user prompt (§7).
+// summarySystemPrompt is the summarizer's fallback system prompt (== claude-code
+// streamCompactSummary fallback path) when no parent session prefix is attached.
+// Thinking is disabled and no tools are offered; the no-tools guardrails live in
+// the user prompt (§7).
 const summarySystemPrompt = "You are a helpful AI assistant tasked with summarizing conversations."
+
+// SummaryPrefix carries the parent session's prompt prefix so AutoCompact's
+// summarization call can reuse the exact cached Tools + System + SystemReminder
+// prefix instead of starting cold (F405).
+type SummaryPrefix struct {
+	System          []string
+	DynamicBoundary int
+	Tools           []llm.ToolSchema
+	SystemReminder  string
+}
+
+type summaryPrefixKey struct{}
+
+// WithSummaryPrefix attaches the parent session's prompt prefix to ctx so
+// ProviderSummarizer forks the cached prefix when summarizing (F405). Passing an
+// empty prefix (neither System nor Tools) is a no-op and keeps standalone mode.
+func WithSummaryPrefix(ctx context.Context, p SummaryPrefix) context.Context {
+	if len(p.System) == 0 && len(p.Tools) == 0 {
+		return ctx
+	}
+	cp := SummaryPrefix{
+		DynamicBoundary: p.DynamicBoundary,
+		SystemReminder:  p.SystemReminder,
+	}
+	if len(p.System) > 0 {
+		cp.System = append([]string(nil), p.System...)
+	}
+	if len(p.Tools) > 0 {
+		cp.Tools = append([]llm.ToolSchema(nil), p.Tools...)
+	}
+	return context.WithValue(ctx, summaryPrefixKey{}, cp)
+}
+
+// SummaryPrefixFrom returns the parent SummaryPrefix attached to ctx, if any.
+func SummaryPrefixFrom(ctx context.Context) (SummaryPrefix, bool) {
+	if ctx == nil {
+		return SummaryPrefix{}, false
+	}
+	p, ok := ctx.Value(summaryPrefixKey{}).(SummaryPrefix)
+	if !ok || (len(p.System) == 0 && len(p.Tools) == 0) {
+		return SummaryPrefix{}, false
+	}
+	return p, true
+}
 
 // F222 (R230) · the in-session compaction budget.
 //
@@ -166,6 +211,7 @@ func ProviderSummarizer(p llm.Provider, maxOutputTokens int, nonStreaming bool) 
 			defer cancel()
 		}
 		work := pairForReplay(msgs)
+		prefix, hasPrefix := SummaryPrefixFrom(ctx)
 		var lastErr error
 		for attempt := 0; attempt <= maxPTLRetries; attempt++ {
 			// The budget is shared across rounds, so a PTL retry cannot restart it.
@@ -174,7 +220,9 @@ func ProviderSummarizer(p llm.Provider, maxOutputTokens int, nonStreaming bool) 
 			if ctx.Err() != nil {
 				return "", inlineCompactTimeoutErr(ctx, budget, lastErr)
 			}
-			raw, err := streamSummary(ctx, p, maxOut, work, nonStreaming)
+			// Include the parent's leading SystemReminder only on attempt 0 when work
+			// still begins at the live working-set prefix (exact KV cache match).
+			raw, err := streamSummary(ctx, p, maxOut, work, nonStreaming, prefix, hasPrefix, attempt == 0)
 			if err == nil {
 				return formatCompactSummary(raw), nil
 			}
@@ -198,8 +246,15 @@ func ProviderSummarizer(p llm.Provider, maxOutputTokens int, nonStreaming bool) 
 // streamSummary issues one summary request (head + summary-request message),
 // retrying transient (non-overflow) stream failures. Overflow is returned
 // immediately so the caller can truncate and retry at a coarser granularity.
-func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.Message, nonStreaming bool) (string, error) {
-	reqMsgs := make([]llm.Message, 0, len(head)+1)
+func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.Message, nonStreaming bool, prefix SummaryPrefix, hasPrefix, includeReminder bool) (string, error) {
+	extra := 1
+	if hasPrefix && includeReminder && prefix.SystemReminder != "" {
+		extra++
+	}
+	reqMsgs := make([]llm.Message, 0, len(head)+extra)
+	if hasPrefix && includeReminder && prefix.SystemReminder != "" {
+		reqMsgs = append(reqMsgs, llm.UserText(prefix.SystemReminder))
+	}
 	reqMsgs = append(reqMsgs, head...)
 	reqMsgs = append(reqMsgs, llm.UserText(compactPrompt))
 	req := llm.CompletionRequest{
@@ -207,6 +262,14 @@ func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.M
 		Messages:  reqMsgs,
 		MaxTokens: maxOut,
 		Thinking:  "disabled",
+	}
+	if hasPrefix {
+		// F405: Fork the parent session's exact System + DynamicBoundary + Tools
+		// so the summarization call shares the cached KV prefix (~97-99% hit rate).
+		// noToolsPreamble/noToolsTrailer instruct the model to reply with text only.
+		req.System = prefix.System
+		req.DynamicBoundary = prefix.DynamicBoundary
+		req.Tools = prefix.Tools
 	}
 	var lastErr error
 	// thinkingCleared tracks the one allowed "stop asserting the thinking mode"
@@ -246,6 +309,13 @@ func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.M
 			}
 		}
 		if callErr == nil {
+			// Defensive guard: if a forked-prefix call with Tools produced only
+			// tool calls and zero text despite noToolsPreamble, retry once without
+			// Tools so summarization still completes cleanly.
+			if strings.TrimSpace(text) == "" && len(req.Tools) > 0 {
+				req.Tools = nil
+				continue
+			}
 			return text, nil
 		}
 		if IsOverflow(callErr) {
@@ -306,7 +376,7 @@ func pairForReplay(msgs []llm.Message) []llm.Message {
 			nc = append(nc, b)
 		}
 		if len(nc) > 0 {
-			out = append(out, llm.Message{Role: m.Role, Content: nc})
+			out = append(out, llm.Message{Role: m.Role, Content: nc, HarnessInjected: m.HarnessInjected})
 		}
 	}
 	return out

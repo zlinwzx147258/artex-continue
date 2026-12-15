@@ -9,11 +9,16 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+
+	"github.com/Autumn-27/norma/safedial"
+	"golang.org/x/net/http/httpproxy"
 )
 
 // allowLocalTargets 决定是否允许把消息投递到环回 / 链路本地地址。
@@ -158,6 +163,9 @@ func isZeroPrefix(b []byte, n int) bool {
 // 真正连接时解析到内网）与重定向（虽然我们已拒绝跨主机跳转，但同主机跳转
 // 仍可能把路径指到别处）。
 func blockInternalDial(_, address string, _ syscall.RawConn) error {
+	if safedial.IsBlockedLoopbackAddr(address) {
+		return fmt.Errorf("safedial: refusing blocked loopback endpoint %s", address)
+	}
 	if allowLocalTargets() {
 		return nil
 	}
@@ -173,6 +181,309 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 		return fmt.Errorf("拒绝投递到本机/链路本地地址 %s（如确需投递到本机服务，设置 %s=1）", ip, AllowLocalTargetsEnv)
 	}
 	return nil
+}
+
+var (
+	proxyProviderMu  sync.RWMutex
+	proxyProviderFn  func() (proxyURL, noProxy string)
+	proxiedClientMu  sync.Mutex
+	proxiedClientKey string
+	proxiedClient    *http.Client
+	proxiedTransport *http.Transport
+)
+
+// SetProxyProvider configures an optional dynamic proxy selector for outbound
+// HTTP notifications. Passing nil (the default) restores strict direct-only
+// delivery (notifyTransport with Proxy = nil). When configured and returning a
+// non-empty proxyURL (and not "direct"), notifications are routed via
+// traffic.ProxyFunc(proxyURL, noProxy) while keeping target-side SSRF checks
+// (blockInternalDial semantics on target URLs + blocked loopback protection).
+func SetProxyProvider(fn func() (proxyURL, noProxy string)) {
+	proxyProviderMu.Lock()
+	proxyProviderFn = fn
+	proxyProviderMu.Unlock()
+	if fn == nil {
+		proxiedClientMu.Lock()
+		if proxiedTransport != nil {
+			proxiedTransport.CloseIdleConnections()
+		}
+		proxiedClientKey = ""
+		proxiedClient = nil
+		proxiedTransport = nil
+		proxiedClientMu.Unlock()
+	}
+}
+
+func canonicalHostPort(raw, defaultPort string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	h, p, err := net.SplitHostPort(s)
+	if err != nil {
+		if defaultPort == "" {
+			return ""
+		}
+		h, p = s, defaultPort
+	}
+	h = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h), "]"), "[")
+	if h == "" || p == "" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		h = addr.WithZone("").Unmap().String()
+	} else {
+		h = strings.TrimSuffix(strings.ToLower(h), ".")
+	}
+	return net.JoinHostPort(h, p)
+}
+
+func canonicalProxyAddr(pu *url.URL) string {
+	if pu == nil || pu.Host == "" {
+		return ""
+	}
+	defPort := ""
+	switch strings.ToLower(pu.Scheme) {
+	case "http":
+		defPort = "80"
+	case "https":
+		defPort = "443"
+	case "socks5", "socks5h":
+		defPort = "1080"
+	}
+	return canonicalHostPort(pu.Host, defPort)
+}
+
+func checkNotifyTargetURL(u *url.URL) error {
+	if u == nil || u.Host == "" {
+		return nil
+	}
+	if safedial.IsBlockedLoopbackAddr(u.Host) {
+		return fmt.Errorf("safedial: refusing blocked loopback endpoint %s", u.Host)
+	}
+	if _, _, err := net.SplitHostPort(u.Host); err != nil && u.Scheme != "" {
+		if safedial.IsBlockedLoopbackAddr(u.Scheme + "://" + u.Host) {
+			return fmt.Errorf("safedial: refusing blocked loopback endpoint %s", u.Host)
+		}
+	}
+	if allowLocalTargets() {
+		return nil
+	}
+	host := u.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		return fmt.Errorf("拒绝投递到本机/链路本地地址 %s（如确需投递到本机服务，设置 %s=1）", host, AllowLocalTargetsEnv)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		ip := net.IP(addr.WithZone("").AsSlice())
+		if isBlockedDialIP(ip) {
+			return fmt.Errorf("拒绝投递到本机/链路本地地址 %s（如确需投递到本机服务，设置 %s=1）", ip, AllowLocalTargetsEnv)
+		}
+	}
+	return nil
+}
+
+func proxiedBlockInternalDial(proxyCanonical string) func(network, address string, c syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		if safedial.IsBlockedLoopbackAddr(address) {
+			return fmt.Errorf("safedial: refusing blocked loopback endpoint %s", address)
+		}
+		if allowLocalTargets() {
+			return nil
+		}
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return err
+		}
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return fmt.Errorf("无法解析目标地址 %q", host)
+		}
+		if isBlockedDialIP(ip) {
+			// Permit dialing the explicitly configured local egress proxy (e.g.
+			// Mihomo mixed-port on 127.0.0.1:<port>) while keeping link-local /
+			// unspecified / multicast and all non-proxy loopback targets blocked.
+			if ip.IsLoopback() && !safedial.Blocked(ip, safedial.ModeSensitive) {
+				addrCanon := canonicalHostPort(address, "")
+				if (proxyCanonical != "" && addrCanon == proxyCanonical) || safedial.IsManagedProxyAddr(address) {
+					return nil
+				}
+			}
+			return fmt.Errorf("拒绝投递到本机/链路本地地址 %s（如确需投递到本机服务，设置 %s=1）", ip, AllowLocalTargetsEnv)
+		}
+		return nil
+	}
+}
+
+func isDirectProxySentinel(raw string) bool {
+	return strings.EqualFold(strings.TrimSpace(raw), "direct")
+}
+
+func maskNotifyProxyURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.ContainsRune(trimmed, '@') {
+		return trimmed
+	}
+	schemeEnd := strings.Index(trimmed, "://")
+	authStart := 0
+	if schemeEnd >= 0 {
+		authStart = schemeEnd + 3
+	}
+	authEnd := len(trimmed)
+	for i := authStart; i < len(trimmed); i++ {
+		switch trimmed[i] {
+		case '/', '?', '#':
+			authEnd = i
+			goto done
+		}
+	}
+done:
+	auth := trimmed[authStart:authEnd]
+	lastAt := strings.LastIndexByte(auth, '@')
+	if lastAt < 0 {
+		return trimmed
+	}
+	return trimmed[:authStart] + "***@" + auth[lastAt+1:] + trimmed[authEnd:]
+}
+
+func validateNotifyProxyURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	masked := maskNotifyProxyURL(trimmed)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("解析代理地址 %q 失败", masked)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	case "":
+		return nil, fmt.Errorf("代理 %q 缺少协议(用 http://、https://、socks5:// 或 socks5h://)", masked)
+	default:
+		return nil, fmt.Errorf("不支持的代理协议 %q(用 http、https、socks5 或 socks5h)", u.Scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return nil, fmt.Errorf("代理 %q 缺少主机地址", masked)
+	}
+	return u, nil
+}
+
+func normalizeNotifyNoProxy(extra string) string {
+	base := []string{"127.0.0.1", "localhost", "::1"}
+	out := make([]string, 0, len(base)+4)
+	seen := make(map[string]struct{}, len(base)+4)
+	add := func(tok string) {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return
+		}
+		k := strings.ToLower(tok)
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, tok)
+	}
+	for _, b := range base {
+		add(b)
+	}
+	for _, f := range strings.FieldsFunc(extra, func(r rune) bool {
+		switch r {
+		case ',', ';', '\r', '\n', ' ', '\t':
+			return true
+		}
+		return false
+	}) {
+		add(f)
+	}
+	return strings.Join(out, ",")
+}
+
+func buildNotifyProxyFunc(pu *url.URL, normNoProxy string) func(*http.Request) (*url.URL, error) {
+	proxyStr := pu.String()
+	cfg := &httpproxy.Config{
+		HTTPProxy:  proxyStr,
+		HTTPSProxy: proxyStr,
+		NoProxy:    normNoProxy,
+	}
+	fn := cfg.ProxyFunc()
+	return func(req *http.Request) (*url.URL, error) {
+		if req == nil || req.URL == nil {
+			return pu, nil
+		}
+		target := req.URL
+		scheme := strings.ToLower(target.Scheme)
+		host := target.Host
+		if host == "" {
+			host = req.Host
+		}
+		if (scheme != "http" && scheme != "https") || host != target.Host {
+			cp := *target
+			if scheme == "wss" {
+				cp.Scheme = "https"
+			} else if scheme != "https" {
+				cp.Scheme = "http"
+			}
+			cp.Host = host
+			target = &cp
+		}
+		return fn(target)
+	}
+}
+
+func notifyClientForRequest() (*http.Client, error) {
+	proxyProviderMu.RLock()
+	fn := proxyProviderFn
+	proxyProviderMu.RUnlock()
+	if fn == nil {
+		return httpClient, nil
+	}
+	proxyURL, noProxy := fn()
+	proxyURL = strings.TrimSpace(proxyURL)
+	if proxyURL == "" || isDirectProxySentinel(proxyURL) {
+		return httpClient, nil
+	}
+	pu, err := validateNotifyProxyURL(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	normNoProxy := normalizeNotifyNoProxy(noProxy)
+	key := pu.String() + "\x00" + normNoProxy
+
+	proxiedClientMu.Lock()
+	defer proxiedClientMu.Unlock()
+	if proxiedClient != nil && proxiedClientKey == key {
+		return proxiedClient, nil
+	}
+	pfn := buildNotifyProxyFunc(pu, normNoProxy)
+	clone := buildNotifyTransport()
+	dialer := &net.Dialer{
+		Timeout: 10 * time.Second,
+		Control: proxiedBlockInternalDial(canonicalProxyAddr(pu)),
+	}
+	clone.DialContext = dialer.DialContext
+	clone.Proxy = func(r *http.Request) (*url.URL, error) {
+		if r != nil && r.URL != nil {
+			if err := checkNotifyTargetURL(r.URL); err != nil {
+				return nil, err
+			}
+		}
+		return pfn(r)
+	}
+	if proxiedTransport != nil {
+		proxiedTransport.CloseIdleConnections()
+	}
+	proxiedTransport = clone
+	proxiedClientKey = key
+	proxiedClient = &http.Client{
+		Timeout:       httpClient.Timeout,
+		Transport:     clone,
+		CheckRedirect: httpClient.CheckRedirect,
+	}
+	return proxiedClient, nil
 }
 
 // notifyDialer 是投递专用的拨号器：超时 + 上面那个守卫。
@@ -281,7 +592,11 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := httpClient.Do(req)
+	cl, err := notifyClientForRequest()
+	if err != nil {
+		return nil, fmt.Errorf("通知代理配置无效: %v", err)
+	}
+	resp, err := cl.Do(req)
 	if err != nil {
 		// 连接被拒、DNS 失败、超时——多为瞬时故障，交给退避重试。
 		//
@@ -375,7 +690,8 @@ func redactURLsInText(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); {
 		rest := s[i:]
-		if strings.HasPrefix(rest, "http://") || strings.HasPrefix(rest, "https://") {
+		if strings.HasPrefix(rest, "http://") || strings.HasPrefix(rest, "https://") ||
+			strings.HasPrefix(rest, "socks5://") || strings.HasPrefix(rest, "socks5h://") {
 			end := len(rest)
 			if j := strings.IndexAny(rest, " \t\n\"'"); j >= 0 {
 				end = j

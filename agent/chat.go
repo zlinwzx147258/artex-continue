@@ -25,18 +25,21 @@ import (
 // LS/Glob/Grep) plus whatever skills/MCP the key is made visible; NO pentest
 // graph/task context is injected (that stays exclusive to MainAgent).
 type ChatAgent struct {
-	prov           llm.Provider
-	model          string
-	workDir        string
-	tx             *transcript.Store
-	window         int
-	proxyAddr      string
-	proxyCACert    string
-	webSearch      WebSearchOpts
-	guard          *guard.Guard // optional; nil disables intercept hooks for chat
-	nonStreamingFn func() bool  // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn   func() bool  // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = send no cap)
+	prov            llm.Provider
+	model           string
+	workDir         string
+	tx              *transcript.Store
+	window          int
+	proxyAddr       string
+	proxyCACert     string
+	egressProxyAddr string
+	noProxy         string
+	disableEnvProxy bool
+	webSearch       WebSearchOpts
+	guard           *guard.Guard // optional; nil disables intercept hooks for chat
+	nonStreamingFn  func() bool  // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn    func() bool  // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn     func() int   // resolver: per-reply output cap (nil/0 = send no cap)
 }
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
@@ -67,7 +70,30 @@ func (c *ChatAgent) maxTokens() int {
 
 // SetProxy points the chat agent's WebFetch/Bash at the recording proxy plus the
 // CA cert it trusts (empty addr = direct). Kept for parity with the other agents.
-func (c *ChatAgent) SetProxy(addr, caCert string) { c.proxyAddr, c.proxyCACert = addr, caCert }
+func (c *ChatAgent) SetProxy(addr, caCert string) {
+	c.proxyAddr, c.proxyCACert = addr, caCert
+	c.egressProxyAddr, c.noProxy, c.disableEnvProxy = "", "", false
+}
+
+// SetProxyConfig configures full proxy/egress/NO_PROXY/direct settings for this
+// chat agent, preserving EgressProxyAddr for general_* agents when MITM capture is on.
+func (c *ChatAgent) SetProxyConfig(cfg ProxyConfig) {
+	c.proxyAddr = cfg.ProxyAddr
+	c.proxyCACert = cfg.ProxyCACert
+	c.egressProxyAddr = cfg.EgressProxyAddr
+	c.noProxy = cfg.NoProxy
+	c.disableEnvProxy = cfg.DisableEnvProxy
+}
+
+func (c *ChatAgent) proxyConfig() ProxyConfig {
+	return ProxyConfig{
+		ProxyAddr:       c.proxyAddr,
+		ProxyCACert:     c.proxyCACert,
+		EgressProxyAddr: c.egressProxyAddr,
+		NoProxy:         c.noProxy,
+		DisableEnvProxy: c.disableEnvProxy,
+	}
+}
 
 // SetWebSearch selects the web_search backend for the chat agent (off by default).
 func (c *ChatAgent) SetWebSearch(o WebSearchOpts) { c.webSearch = o }
@@ -76,11 +102,28 @@ func (c *ChatAgent) SetWebSearch(o WebSearchOpts) { c.webSearch = o }
 // agent. Must be called before Chat; safe to call multiple times.
 func (c *ChatAgent) SetGuard(g *guard.Guard) { c.guard = g }
 
+// chatStaticWorkDirSpec is the static, cross-session shared file-output rule
+// placed ahead of per-session workDir so different chat threads (including
+// triggered reporter/retester conversations) share the static system prefix.
+func chatStaticWorkDirSpec() string {
+	return "\n\n**文件输出规约**：需要写文件时，一律写到当前会话工作目录（默认 CWD，相对路径即落在这里）——不要写 /tmp 或其他绝对路径。"
+}
+
+// chatSessionWorkDirLine renders the per-session concrete directory line placed
+// AFTER static instructions, chatAttachmentSpec, FindingGuidance, and
+// <available-deferred-tools>.
+func chatSessionWorkDirLine(workDir string) string {
+	if strings.TrimSpace(workDir) == "" {
+		return ""
+	}
+	return "\n\n当前会话工作目录：" + workDir + "（默认 CWD，相对路径即落在这里，也可用该绝对路径）。"
+}
+
 // chatWorkDirSpec returns a working-directory notice appended to every chat
 // agent's system prompt. Mirrors artifactSpec but without pentest-specific
 // wording ("payload", "抓响应体") that would be odd in a general assistant.
 func chatWorkDirSpec(workDir string) string {
-	return "\n\n**文件输出规约**：需要写文件时，一律写到工作目录 " + workDir + "（这是默认 CWD，相对路径即落在这里，也可用该绝对路径）——不要写 /tmp 或其他绝对路径。"
+	return chatStaticWorkDirSpec() + chatSessionWorkDirLine(workDir)
 }
 
 // chatAttachmentSpec is the code-owned attachment notice appended to every chat
@@ -135,13 +178,21 @@ func chatSystem(agentKey, dataDir, workDir string) string {
 // carry: rendering therefore failed on EVERY turn and silently substituted
 // DefaultAssistantPrompt, so "planner 定制模板失效" was invisible (R60). The variable
 // mismatch itself is why the report exists; surfacing it is what makes it fixable.
-func chatSystemReport(agentKey, dataDir, workDir string) (string, RenderInfo) {
+// chatStaticSystemReport builds the session-independent static prefix (body +
+// static file-output rule + attachment notice) so ChatAgent.Chat can place the
+// per-session working directory AFTER FindingGuidance and <available-deferred-tools>.
+func chatStaticSystemReport(agentKey, dataDir string) (string, RenderInfo) {
 	def := DefaultAssistantPrompt
 	if agentKey == "general_assistant" {
 		def = generalAssistantDefaultTmpl
 	}
 	body, info := renderSystemReport(agentKey, def, chatVars{DataDir: dataDir, Now: nowStr()})
-	return body + chatWorkDirSpec(workDir) + chatAttachmentSpec(), info
+	return body + chatStaticWorkDirSpec() + chatAttachmentSpec(), info
+}
+
+func chatSystemReport(agentKey, dataDir, workDir string) (string, RenderInfo) {
+	staticBody, info := chatStaticSystemReport(agentKey, dataDir)
+	return staticBody + chatSessionWorkDirLine(workDir), info
 }
 
 // emitPromptNotice records a prompt-degradation notice as an agent step. IsError
@@ -256,8 +307,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 
-	promptBody, promptInfo := chatSystemReport(agentKey, c.workDir, sessionWorkDir)
-	system, boundary := deferredSystem(promptBody, def)
+	staticBody, promptInfo := chatStaticSystemReport(agentKey, c.workDir)
+	system, boundary := deferredSystemWithSuffix(staticBody, chatSessionWorkDirLine(sessionWorkDir), def)
 	// A stored/shipped template that failed to render is a silent loss of the
 	// operator's configuration. Publish it on the SAME emit channel every other step
 	// uses, so it lands in the conversation's activity list (the transcript page) and
@@ -267,10 +318,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	if summary, detail := PromptDegradeNotice(promptInfo); summary != "" {
 		emitPromptNotice(emit, agentKey, summary, detail)
 	}
-	effProxyAddr, effProxyCACert := c.proxyAddr, c.proxyCACert
-	if strings.HasPrefix(agentKey, "general_") && effProxyCACert != "" {
-		effProxyAddr, effProxyCACert = "", ""
-	}
+	general := strings.HasPrefix(agentKey, "general_")
+	tools, bashEnv := appendAgentNetworkTools(tools, c.proxyConfig(), general, ws)
 	opts := agentcore.Options{
 		Provider:        c.prov,
 		SystemPrompt:    system,
@@ -279,25 +328,12 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchProxy:   effProxyAddr,
-		WebFetchCACert:  effProxyCACert,
-		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
-		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:       ws.Enabled,
-		WebSearchBackend:      ws.Backend,
-		BraveSearchAPIKey:     ws.BraveKey,
-		TavilySearchAPIKey:    ws.TavilyKey,
-		DeepSeekSearchBaseURL: ws.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  ws.DeepSeekAPIKey,
-		DeepSeekSearchModel:   ws.DeepSeekModel,
-		WebSearchProxy:        ws.Proxy,
-		BashEnv:               proxyEnv(effProxyAddr, effProxyCACert), // Bash 子命令默认走代理+信任 CA
-		WorkingDir:            sessionWorkDir,
-		MaxTurns:              maxTurns,
-		MaxDuration:           maxDuration,
-		Compaction:            compactionConfig(c.window),
-		Todos:                 actool.NewTodoStore(),
+		BashEnv:         bashEnv, // Bash 子命令默认走代理 + NO_PROXY + 信任 CA（或显式清空环境代理）
+		WorkingDir:      sessionWorkDir,
+		MaxTurns:        maxTurns,
+		MaxDuration:     maxDuration,
+		Compaction:      compactionConfig(c.window),
+		Todos:           actool.NewTodoStore(),
 		// large tool output spills to cmd-output/ under the session dir.
 		// 截断上限用 SDK 默认(tool.Capture 的 30000 字符)。
 		ToolOutputDir: filepath.Join(sessionWorkDir, "cmd-output"),

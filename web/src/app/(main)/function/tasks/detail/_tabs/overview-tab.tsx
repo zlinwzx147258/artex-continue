@@ -31,6 +31,7 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { startVisibilityAwareInterval } from "@/hooks/use-visibility-aware-interval";
 import { api } from "@/lib/api";
 import {
@@ -55,6 +56,7 @@ import type {
   TaskMode,
   TaskNode,
   TaskScopeRow,
+  WorkerUsage,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -65,10 +67,19 @@ function fmtTokens(n: number): string {
   return String(n);
 }
 
-// 缓存命中率 = 缓存读 / 输入（InputTokens 已含 cache_read 子集，故比值在 0–100%）。
+// 缓存命中率 = 缓存读 / 输入（InputTokens 已含 cache_read 子集，故比值在 0–100%，保留 1 位小数）。
 function cacheHitRate(cacheRead: number, input: number): string {
   if (input <= 0) return "—";
-  return Math.round((cacheRead / input) * 100) + "%";
+  const pct = Math.min(100, Math.max(0, (cacheRead / input) * 100));
+  return `${pct.toFixed(1)}%`;
+}
+
+function laneHitTone(cacheRead: number, input: number): string {
+  if (input <= 0) return "text-muted-foreground";
+  const pct = (cacheRead / input) * 100;
+  if (pct >= 90) return "text-emerald-500";
+  if (pct >= 60) return "text-amber-500";
+  return "text-muted-foreground";
 }
 
 // 测试范围一条的显示值：域名 / 网段 / 公司。
@@ -152,8 +163,9 @@ export function OverviewTab({
   const [scopeValueInput, setScopeValueInput] = React.useState("");
   const [scopeBusy, setScopeBusy] = React.useState(false);
   const [scopeErr, setScopeErr] = React.useState("");
-  // 按模型的 token 用量（来自常开的 llm_usage 计量账本，逐次精确）。
+  // 按模型 / 按通道的 token 用量（来自常开的 llm_usage 计量账本，逐次精确）。
   const [modelTokens, setModelTokens] = React.useState<ModelTokenStat[]>([]);
+  const [workerTokens, setWorkerTokens] = React.useState<WorkerUsage[]>([]);
   // 目标管理：目标列表 + 新增表单 + 行内编辑状态。
   const [goals, setGoals] = React.useState<TaskGoal[]>([]);
   const [goalText, setGoalText] = React.useState("");
@@ -221,6 +233,7 @@ export function OverviewTab({
         const resp = await api.tokensByModel(forTask);
         if (!mountedRef.current || taskIdRef.current !== forTask || tokensSeqRef.current !== seq) return;
         setModelTokens(resp.models);
+        setWorkerTokens(resp.by_worker ?? []);
       } catch {
         // 忽略：无 PG 时接口报错，卡片自然为空
       } finally {
@@ -1279,6 +1292,30 @@ export function OverviewTab({
                   </tbody>
                 </table>
               </div>
+              {workerTokens.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 border-t pt-2 text-xs">
+                  <span className="text-muted-foreground mr-1">按通道命中率</span>
+                  {workerTokens.map((w) => (
+                    <Tooltip key={w.worker}>
+                      <TooltipTrigger asChild>
+                        <span className="inline-flex cursor-help items-center gap-1 rounded-md border bg-muted/30 px-2 py-0.5 font-mono tabular-nums">
+                          <span className="text-muted-foreground">{w.worker}</span>
+                          <span className={cn("font-semibold", laneHitTone(w.cache_read_tokens, w.input_tokens))}>
+                            {cacheHitRate(w.cache_read_tokens, w.input_tokens)}
+                          </span>
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent side="top" className="block text-[11px] tabular-nums">
+                        <div className="font-mono font-semibold">{w.worker}</div>
+                        <div className="mt-0.5 opacity-85">
+                          调用 {w.calls} · 输入 {fmtTokens(w.input_tokens)} · 缓存读 {fmtTokens(w.cache_read_tokens)} ·
+                          输出 {fmtTokens(w.output_tokens)}
+                        </div>
+                      </TooltipContent>
+                    </Tooltip>
+                  ))}
+                </div>
+              )}
             </>
           ) : (
             <p className="text-muted-foreground text-sm">暂无 LLM 用量（任务尚未产生调用，或记录仍在写入）。</p>

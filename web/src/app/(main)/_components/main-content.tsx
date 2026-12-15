@@ -11,6 +11,7 @@ import { api } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
 import { cn } from "@/lib/utils";
 
+import { ProxyStatusPill } from "./proxy-status-pill";
 import { AccountSwitcher } from "./sidebar/account-switcher";
 import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog } from "./sidebar/search-dialog";
@@ -75,6 +76,7 @@ export function MainContent({ children }: { children: ReactNode }) {
             {version && (
               <span className="font-medium text-muted-foreground text-xs tabular-nums">版本 · {version}</span>
             )}
+            <ProxyStatusPill />
             <UpdateBadge />
             <LayoutControls />
             <ThemeSwitcher />

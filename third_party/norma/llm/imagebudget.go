@@ -309,12 +309,16 @@ func omittedImageNotice(size, keptCount, keptBytes int, px ...int64) string {
 				"content. Read the file again if you still need it, or shrink it.]",
 			budget, imageMiBText(size))
 	}
+	// F405: Do not embed volatile request-wide keptCount/keptBytes into the
+	// omitted-image placeholder. Embedding them mutates every previously omitted
+	// earlier turn whenever later turns add/change images, invalidating the KV
+	// prefix cache from the oldest omitted image onward.
+	_ = keptBytes
 	return fmt.Sprintf(
-		"[image not sent — this request already carries %d image(s) (%s), and the per-request image budget is "+
-			"%s, so this %s one was omitted to keep the image payload bounded. Its pixels are NOT "+
-			"in this request: do not describe or guess at its content. Read the file again if you still need it "+
-			"(shed older images first), or shrink it.]",
-		keptCount, imageMiBText(keptBytes), budget, imageMiBText(size))
+		"[image not sent — this %s image was omitted to stay within the per-request image budget (%s). "+
+			"Its pixels are NOT in this request: do not describe or guess at its content. "+
+			"Read the file again if you still need it (shed older images first), or shrink it.]",
+		imageMiBText(size), budget)
 }
 
 // mib renders a byte count as MiB with one decimal — enough to tell a 300 KiB

@@ -116,6 +116,7 @@ func run() int {
 	// is deliberately one line — the logic lives in integrity_windows.go /
 	// integrity_other.go so it stays platform-split and out of main.go's way.
 	reportIntegrityPolicy()
+	server.SetProcessLowIntegrity(isProcessLowIntegrity())
 
 	// capture backend logs into the in-memory sink (still to stderr) so the /logs
 	// page can show a live log stream. Do this first, to catch startup logs too.
@@ -217,7 +218,12 @@ func run() int {
 	defer stop()
 	ctx, shutdown := shutdownContext(sigCtx)
 
-	mgr, err := server.NewManager(*dataDir, *proxy)
+	// keyDir 是 JWT 签名密钥(jwt.key)及 Mihomo 运行时文件(<keyDir>/mihomo)的落盘目录，
+	// 严格位于 dataDir 之外，确保绝不经 /api/workspace 暴露。
+	keyDir := resolveKeyDir()
+	log.Printf("[config] JWT 密钥目录: %s", keyDir)
+
+	mgr, err := server.NewManagerWithKeyDir(*dataDir, *proxy, keyDir)
 	if err != nil {
 		shutdown(agent.AbortShutdown)
 		// NewManager's error set is NOT uniformly fatal, so it must not be mapped
@@ -255,22 +261,6 @@ func run() int {
 		skillDir = abs
 	}
 	log.Printf("[config] skill 目录: %s", skillDir)
-	// keyDir 是 JWT 签名密钥(jwt.key)的落盘目录。分三种情况（fix F149 / R94 M2）：
-	//
-	//  1. ARTEX_KEY_DIR 显式指定 → 用它。给"密钥目录近只读、但数据目录要可写"的
-	//     部署留的逃生口（镜像里 /app 属于镜像层，加非 root USER 后不可写）。
-	//  2. dataDir 与 BaseDir() 不同（用户传了 -data）→ 密钥跟着 dataDir 走。
-	//     这样密钥与数据一起被持久化，重建容器不换 key。同时它**可证明地是行为保持**：
-	//     dataDir 现在不在 /app 下，所以按 auth.go 的 legacy 迁移逻辑会把
-	//     /app/jwt.key 当成 legacy 复制过来并删除 —— 有 key 的部署 token 不失效。
-	//  3. 否则（默认：dataDir=BaseDir()/data）→ 保持 BaseDir()，即 <可执行文件目录>。
-	//     刻意**不**改成 dataDir：dataDir 是经 /api/workspace 暴露给登录用户的
-	//     可浏览工作区（workspace.go wsRoot() == m.dir == dataDir），把签名密钥放进去
-	//     正是 F86/F124 修掉的「密钥可经文件管理器下载」；而 Docker 下改成 /app/data
-	//     还会被 auth.go 当成 legacy 复制回 /app、导致每次启动都新生成一把 key
-	//     （旧 token 全失效）。容器那条路径由 Dockerfile/compose 持久化 /app 解决。
-	keyDir := resolveKeyDir()
-	log.Printf("[config] JWT 密钥目录: %s", keyDir)
 	srv, err := server.NewE(ctx, mgr, skillDir, *dataDir, keyDir)
 	if err != nil {
 		log.Printf("init server: %v（该错误重跑也不会改变，退出码 %d 让守护脚本停止重启）", err, selfupdate.ExitStartup)

@@ -1,17 +1,22 @@
 package llmpool
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"iter"
 	"log"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 )
 
 // Member is one LLM profile in the chain, already built into a provider (wrapped
@@ -42,13 +47,36 @@ const RankActive = int(^uint(0)>>1) - 1
 // ErrExhausted is returned when every member of the chain failed.
 var ErrExhausted = errors.New("LLM 轮询：所有配置均不可用")
 
+const (
+	defaultSessionPinCap = 4096
+	defaultSessionPinTTL = 30 * time.Minute
+)
+
+type sessionPinEntry struct {
+	sessionID string
+	memberID  int64
+	expiresAt time.Time
+}
+
 // Pool is an llm.Provider that fails over across an ordered chain of members.
-// It is safe for concurrent use: members are immutable after construction and
-// all mutable state lives in the shared Registry.
+// It is safe for concurrent use: members are immutable after construction,
+// health state lives in the shared Registry, and per-session affinity pins are
+// protected by pinMu.
 type Pool struct {
 	members []*Member // in chain order (active first, then priority DESC)
 	health  *Registry
-	rr      atomic.Uint64 // rotates the starting point within an equal-priority group
+	rr      atomic.Uint64 // fallback rotation within an equal-rank group when session ID is empty
+
+	// Bounded LRU + idle-TTL failover stickiness map (sessionID -> memberID).
+	// Keeps an active session pinned to the member that already holds its warm
+	// KV cache (e.g. a backup reached after primary failover) instead of snapping
+	// back mid-session when the primary's cooldown expires.
+	pinMu  sync.Mutex
+	pinMap map[string]*list.Element
+	pinLRU *list.List
+	pinCap int
+	pinTTL time.Duration
+	nowFn  func() time.Time
 }
 
 // New builds a Pool over members (already in chain order). Returns nil when the
@@ -61,7 +89,115 @@ func New(members []*Member, health *Registry) *Pool {
 	if health == nil {
 		health = NewRegistry(nil, nil)
 	}
-	return &Pool{members: members, health: health}
+	return &Pool{
+		members: members,
+		health:  health,
+		pinCap:  defaultSessionPinCap,
+		pinTTL:  defaultSessionPinTTL,
+	}
+}
+
+func sessionIDFromCtx(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	return strings.TrimSpace(transcript.SessionIDFrom(ctx))
+}
+
+func fnv64a(s string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum64()
+}
+
+func (p *Pool) now() time.Time {
+	if p.nowFn != nil {
+		return p.nowFn()
+	}
+	return time.Now()
+}
+
+func (p *Pool) pinnedMember(sid string) (int64, bool) {
+	if sid == "" || len(p.members) <= 1 {
+		return 0, false
+	}
+	p.pinMu.Lock()
+	defer p.pinMu.Unlock()
+	if p.pinMap == nil {
+		return 0, false
+	}
+	el, ok := p.pinMap[sid]
+	if !ok {
+		return 0, false
+	}
+	ent := el.Value.(*sessionPinEntry)
+	if !p.now().Before(ent.expiresAt) {
+		p.pinLRU.Remove(el)
+		delete(p.pinMap, sid)
+		return 0, false
+	}
+	p.pinLRU.MoveToFront(el)
+	return ent.memberID, true
+}
+
+func (p *Pool) pinSession(sid string, memberID int64) {
+	if sid == "" || len(p.members) <= 1 {
+		return
+	}
+	p.pinMu.Lock()
+	defer p.pinMu.Unlock()
+	if p.pinMap == nil {
+		p.pinMap = make(map[string]*list.Element)
+		p.pinLRU = list.New()
+	}
+	capLimit := p.pinCap
+	if capLimit <= 0 {
+		capLimit = defaultSessionPinCap
+	}
+	ttl := p.pinTTL
+	if ttl <= 0 {
+		ttl = defaultSessionPinTTL
+	}
+	now := p.now()
+	exp := now.Add(ttl)
+	if el, ok := p.pinMap[sid]; ok {
+		ent := el.Value.(*sessionPinEntry)
+		ent.memberID = memberID
+		ent.expiresAt = exp
+		p.pinLRU.MoveToFront(el)
+		return
+	}
+	for p.pinLRU.Len() > 0 {
+		back := p.pinLRU.Back()
+		old := back.Value.(*sessionPinEntry)
+		if !now.Before(old.expiresAt) || p.pinLRU.Len() >= capLimit {
+			p.pinLRU.Remove(back)
+			delete(p.pinMap, old.sessionID)
+			continue
+		}
+		break
+	}
+	el := p.pinLRU.PushFront(&sessionPinEntry{
+		sessionID: sid,
+		memberID:  memberID,
+		expiresAt: exp,
+	})
+	p.pinMap[sid] = el
+}
+
+func (p *Pool) unpinSessionIf(sid string, memberID int64) {
+	if sid == "" || len(p.members) <= 1 {
+		return
+	}
+	p.pinMu.Lock()
+	defer p.pinMu.Unlock()
+	if p.pinMap == nil {
+		return
+	}
+	if el, ok := p.pinMap[sid]; ok && el.Value.(*sessionPinEntry).memberID == memberID {
+		p.pinLRU.Remove(el)
+		delete(p.pinMap, sid)
+	}
 }
 
 // Members returns the chain in order (read-only).
@@ -80,7 +216,8 @@ func (p *Pool) Head() *Member { return p.members[0] }
 // credit, 401 bad key, 429, 5xx) all surface during request establishment,
 // before the body is read, so they always land in the safe window.
 func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	order := p.order(req)
+	sid := sessionIDFromCtx(ctx)
+	order := p.orderFor(ctx, req)
 	return func(yield func(llm.StreamEvent, error) bool) {
 		var lastErr error
 		for i, m := range order {
@@ -100,6 +237,7 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 				// the iterator, so any code placed after the yield never runs.
 				// Cancellation is not a provider fault and must not count.
 				if err != nil && shouldFailover(ctx, err) {
+					p.unpinSessionIf(sid, m.ID)
 					if p.health.Trip(m.ID, trimErr(err), isHardFailure(err)) {
 						log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
 					}
@@ -114,9 +252,11 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 			}
 			if failed == nil {
 				p.health.Pass(m.ID) // completed without error
+				p.pinSession(sid, m.ID)
 				return
 			}
 			lastErr = failed
+			p.unpinSessionIf(sid, m.ID)
 			hard := isHardFailure(failed)
 			if p.health.Trip(m.ID, trimErr(failed), hard) {
 				log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(failed))
@@ -141,12 +281,14 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 // tried without risk of duplicated output. Mirrors Stream's health-tripping and
 // chain-exhaustion behavior.
 func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	order := p.order(req)
+	sid := sessionIDFromCtx(ctx)
+	order := p.orderFor(ctx, req)
 	var lastErr error
 	for i, m := range order {
 		msg, sr, usage, err := m.Prov.Complete(ctx, req)
 		if err == nil {
 			p.health.Pass(m.ID)
+			p.pinSession(sid, m.ID)
 			return msg, sr, usage, nil
 		}
 		if !shouldFailover(ctx, err) {
@@ -155,6 +297,7 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 			return llm.Message{}, "", llm.Usage{}, err
 		}
 		lastErr = err
+		p.unpinSessionIf(sid, m.ID)
 		hard := isHardFailure(err)
 		if p.health.Trip(m.ID, trimErr(err), hard) {
 			log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
@@ -172,12 +315,19 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 	return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w：%v", ErrExhausted, lastErr)
 }
 
-// order picks the members to try, in order: skip those in a cooling-off window
-// and those whose context window can't hold this request, then rotate within each
-// equal-priority group so same-priority profiles share the load. Never returns an
-// empty slice — if everything is filtered out, the head of the chain is tried
-// anyway, since stalling the engine is worse than one more failed request.
+// order picks the members to try for a sessionless request.
 func (p *Pool) order(req llm.CompletionRequest) []*Member {
+	return p.orderFor(context.Background(), req)
+}
+
+// orderFor picks the members to try, in order: skip those in a cooling-off
+// window and those whose context window can't hold this request, then pick a
+// session-sticky starting offset within each equal-priority group via FNV-1a
+// of transcript.SessionIDFrom(ctx) (falling back to round-robin ONLY when no
+// session ID is present). If this session is already pinned to a healthy,
+// fitting member (e.g. after a primary failover), move that member to the front
+// so the session retains its warm KV cache instead of snapping back mid-session.
+func (p *Pool) orderFor(ctx context.Context, req llm.CompletionRequest) []*Member {
 	est := estimateTokens(req)
 	var open []*Member
 	for _, m := range p.members {
@@ -210,7 +360,28 @@ func (p *Pool) order(req llm.CompletionRequest) []*Member {
 		}
 		return []*Member{best}
 	}
-	return rotateGroups(open, p.rr.Add(1)-1)
+	sid := sessionIDFromCtx(ctx)
+	var off uint64
+	if sid != "" {
+		off = fnv64a(sid)
+	} else {
+		off = p.rr.Add(1) - 1
+	}
+	ordered := rotateGroups(open, off)
+	if sid != "" {
+		if pinnedID, ok := p.pinnedMember(sid); ok {
+			for i, m := range ordered {
+				if m.ID == pinnedID {
+					if i > 0 {
+						copy(ordered[1:i+1], ordered[0:i])
+						ordered[0] = m
+					}
+					break
+				}
+			}
+		}
+	}
+	return ordered
 }
 
 // rotateGroups rotates each run of equal-ranked members by n, so profiles sharing

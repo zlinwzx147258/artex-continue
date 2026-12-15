@@ -27,6 +27,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/safedial"
 	"github.com/Autumn-27/norma/skill"
@@ -2268,7 +2269,7 @@ func (s *Server) pgListProfiles(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"profiles": llmProfileDTOs(ps)})
+	writeJSON(w, 200, map[string]any{"profiles": llmProfileDTOsWithManager(ps, s.m)})
 }
 
 // llmProfileFormats 是 llm_profiles.format 的全部合法取值，必须与 schema.sql 的
@@ -2293,6 +2294,7 @@ func validateLLMProfile(p *db.LLMProfile) string {
 	p.Format = strings.TrimSpace(p.Format)
 	p.Model = strings.TrimSpace(p.Model)
 	p.BaseURL = strings.TrimSpace(p.BaseURL)
+	p.Proxy = strings.TrimSpace(p.Proxy)
 	switch {
 	case p.Name == "":
 		return "配置名称不能为空"
@@ -2307,6 +2309,9 @@ func validateLLMProfile(p *db.LLMProfile) string {
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return "base_url 必须是 http/https 且包含主机名（留空表示使用该格式的公共端点）"
 		}
+	}
+	if err := traffic.ValidateProxySetting(p.Proxy); err != nil {
+		return err.Error()
 	}
 	return ""
 }
@@ -2618,14 +2623,29 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 		effectiveProxy = profileProxy
 	}
-	var proxyURL *url.URL
-	if effectiveProxy != "" {
-		pu, err := parseProxyURL(effectiveProxy)
+	if err := traffic.ValidateProxySetting(effectiveProxy); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	// Resolve the effective transport proxy AFTER B-01 validation passes so
+	// inherit ("") profiles transparently list models through Mihomo when
+	// mihomo_proxy_llm=true, while honoring "direct" and NO_PROXY bypasses.
+	transportProxy := effectiveProxy
+	noProxy := ""
+	if s.m != nil {
+		transportProxy, _ = s.m.EffectiveLLMProxy(effectiveProxy, baseURL)
+		noProxy = s.m.NoProxy()
+	} else if traffic.IsDirectSentinel(effectiveProxy) {
+		transportProxy = ""
+	}
+	var proxyFn func(*http.Request) (*url.URL, error)
+	if transportProxy != "" {
+		pf, err := traffic.ProxyFunc(transportProxy, noProxy)
 		if err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
-		proxyURL = pu
+		proxyFn = pf
 	}
 	if baseURL != "" {
 		u, err := url.Parse(baseURL)
@@ -2692,9 +2712,9 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	// legitimately be loopback or RFC1918, but link-local/metadata is refused.
 	// Proxy first, guard second: the guard wraps Transport.Proxy, so it must be
 	// applied to a transport that already knows how to proxy (see safedial's note).
-	transport := &http.Transport{}
-	if proxyURL != nil {
-		transport.Proxy = http.ProxyURL(proxyURL)
+	transport := &http.Transport{Proxy: nil}
+	if proxyFn != nil {
+		transport.Proxy = proxyFn
 	}
 	transport = safedial.GuardTransport(transport, safedial.Posture())
 	client := &http.Client{

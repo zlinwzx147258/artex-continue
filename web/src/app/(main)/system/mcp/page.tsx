@@ -1,27 +1,25 @@
 "use client";
 
 import * as React from "react";
-import { toast } from "sonner";
-import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
 
+import Link from "next/link";
+
+import { AlertTriangleIcon, InfoIcon, PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
+import { toast } from "sonner";
+
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import { Badge } from "@/components/ui/badge";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetDescription,
-} from "@/components/ui/sheet";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { MCPServer, MCPTool, Agent } from "@/lib/types";
+import { findManualProxyEnvKeys, findManualProxyEnvKeysInText } from "@/lib/proxy-utils";
+import type { Agent, MCPServer, MCPTool } from "@/lib/types";
 
 type Transport = "stdio" | "http" | "sse";
 type FormState = {
@@ -61,19 +59,22 @@ export default function MCPPage() {
   const toolsReqRef = React.useRef(0);
 
   const load = React.useCallback(() => {
-    api.agents().then(setAgents).catch(() => {});
-    api
+    void api
+      .agents()
+      .then(setAgents)
+      .catch(() => undefined);
+    void api
       .mcpServers()
       .then((ss) => {
         setServers(ss);
-        ss.forEach((s) =>
-          api
+        for (const s of ss) {
+          void api
             .resourceVisibility("mcp", s.id)
             .then((ids) => setVisibility((v) => ({ ...v, [s.id]: ids })))
-            .catch(() => {}),
-        );
+            .catch(() => undefined);
+        }
       })
-      .catch(() => {});
+      .catch(() => undefined);
   }, []);
   React.useEffect(() => {
     load();
@@ -131,7 +132,7 @@ export default function MCPPage() {
     setRefreshing(false);
     setTab("config");
     setOpen(true);
-    loadTools(s.id);
+    void loadTools(s.id);
   }
 
   async function loadTools(id: number) {
@@ -256,8 +257,38 @@ export default function MCPPage() {
   }
 
   function renderForm() {
+    const isBrowserMcp = (editing?.name ?? form.name).trim().toLowerCase() === "browser";
+    const manualProxyEnvKeys =
+      form.transport === "stdio" && !isBrowserMcp ? findManualProxyEnvKeysInText(form.env) : [];
+
     return (
       <div className="grid gap-4 py-4">
+        {isBrowserMcp && (
+          <div className="flex items-start gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 p-3 text-sky-700 text-xs leading-relaxed dark:text-sky-300">
+            <InfoIcon className="mt-0.5 size-4 shrink-0" />
+            <div>
+              代理参数与 MITM CA 由「
+              <Link href="/system/proxy" className="font-medium underline underline-offset-2">
+                网络代理 / 流量捕获
+              </Link>
+              」自动托管同步（含 NO_PROXY 绕过列表）。手动添加的 <code>--proxy-server</code>、
+              <code>--proxy-bypass</code> 或 <code>NODE_EXTRA_CA_CERTS</code> 会在代理变更时被自动覆写。
+            </div>
+          </div>
+        )}
+        {manualProxyEnvKeys.length > 0 && (
+          <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-amber-700 text-xs leading-relaxed dark:text-amber-300">
+            <AlertTriangleIcon className="mt-0.5 size-4 shrink-0" />
+            <div>
+              检测到手动代理环境变量（<code className="font-mono">{manualProxyEnvKeys.join(", ")}</code>
+              ），将覆盖系统托管代理。建议移除并交由「
+              <Link href="/system/proxy" className="font-medium underline underline-offset-2">
+                网络代理
+              </Link>
+              」统一管理。
+            </div>
+          </div>
+        )}
         <div className="grid gap-2">
           <Label>传输方式</Label>
           <div className="flex gap-2">
@@ -328,13 +359,16 @@ export default function MCPPage() {
               value={form.url}
               onChange={(e) => setF({ url: e.target.value })}
             />
-            <label className="flex items-center gap-2 text-sm">
+            <div className="flex items-center gap-2">
               <Checkbox
+                id="m-insecure"
                 checked={form.insecure}
                 onCheckedChange={(v) => setF({ insecure: v === true })}
               />
-              跳过 TLS 证书校验（自签证书）
-            </label>
+              <Label htmlFor="m-insecure" className="cursor-pointer font-normal text-sm">
+                跳过 TLS 证书校验（自签证书）
+              </Label>
+            </div>
           </div>
         )}
         <div className="grid gap-2">
@@ -405,57 +439,101 @@ export default function MCPPage() {
           <span className="text-sm">添加 MCP</span>
         </button>
 
-        {servers.map((s) => (
-          <Card
-            key={s.id}
-            onClick={() => openEdit(s)}
-            className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
-          >
-            <CardHeader>
-              <div className="flex items-center gap-2">
-                <ServerIcon className="text-muted-foreground size-4 shrink-0" />
-                <CardTitle className="truncate text-base">{s.name}</CardTitle>
-                <Badge variant="outline" className="uppercase">
-                  {s.transport}
-                </Badge>
-                <div className="ml-auto flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
-                  <Switch
-                    checked={s.enabled}
-                    onCheckedChange={() => toggleEnabled(s)}
-                    aria-label="启用"
-                  />
-                  <Button
-                    size="icon"
-                    variant="outline"
-                    aria-label="删除"
-                    onClick={() => removeServer(s)}
-                  >
-                    <Trash2Icon className="text-destructive" />
-                  </Button>
+        {servers.map((s) => {
+          const isBrowser = s.name.trim().toLowerCase() === "browser";
+          const manualProxyKeys = s.transport === "stdio" && !isBrowser ? findManualProxyEnvKeys(s.env) : [];
+          return (
+            <Card
+              key={s.id}
+              onClick={() => openEdit(s)}
+              className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
+            >
+              <CardHeader>
+                <div className="flex items-center gap-2">
+                  <ServerIcon className="text-muted-foreground size-4 shrink-0" />
+                  <CardTitle className="truncate text-base">{s.name}</CardTitle>
+                  <Badge variant="outline" className="uppercase">
+                    {s.transport}
+                  </Badge>
+                  <div className="ml-auto flex items-center gap-2">
+                    <Switch
+                      checked={s.enabled}
+                      onClick={(e) => e.stopPropagation()}
+                      onCheckedChange={() => void toggleEnabled(s)}
+                      aria-label="启用"
+                    />
+                    <Button
+                      size="icon"
+                      variant="outline"
+                      aria-label="删除"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void removeServer(s);
+                      }}
+                    >
+                      <Trash2Icon className="text-destructive" />
+                    </Button>
+                  </div>
                 </div>
-              </div>
-            </CardHeader>
-            <CardContent className="grid gap-3">
-              <p className="text-muted-foreground text-sm">
-                {s.tools && s.tools.length > 0 ? `${s.tools.length} 个工具` : "尚未发现工具"}
-              </p>
-              <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
-                <span className="text-muted-foreground text-xs">可见性（按 Agent 授权）</span>
-                <div className="flex flex-wrap gap-x-4 gap-y-2">
-                  {agents.map((a) => (
-                    <label key={a.key} className="flex items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={(visibility[s.id] ?? []).includes(a.id)}
-                        onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
-                      />
-                      {a.name}
-                    </label>
-                  ))}
+              </CardHeader>
+              <CardContent className="grid gap-3">
+                {isBrowser && (
+                  <div className="flex items-start gap-1.5 rounded-md border border-sky-500/30 bg-sky-500/10 px-2.5 py-2 text-sky-700 text-xs leading-relaxed dark:text-sky-300">
+                    <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
+                    <span>
+                      代理参数与 MITM CA 由「
+                      <Link
+                        href="/system/proxy"
+                        onClick={(e) => e.stopPropagation()}
+                        className="font-medium underline underline-offset-2"
+                      >
+                        网络代理 / 流量捕获
+                      </Link>
+                      」自动托管同步（含 NO_PROXY 绕过列表）
+                    </span>
+                  </div>
+                )}
+                {manualProxyKeys.length > 0 && (
+                  <div className="flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-amber-700 text-xs leading-relaxed dark:text-amber-300">
+                    <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+                    <span>
+                      检测到手动代理环境变量（<code className="font-mono">{manualProxyKeys.join(", ")}</code>
+                      ），将覆盖系统托管代理
+                    </span>
+                  </div>
+                )}
+                <p className="text-muted-foreground text-sm">
+                  {s.tools && s.tools.length > 0 ? `${s.tools.length} 个工具` : "尚未发现工具"}
+                </p>
+                <div className="grid gap-2">
+                  <span className="text-muted-foreground text-xs">可见性（按 Agent 授权）</span>
+                  <div className="flex flex-wrap gap-x-4 gap-y-2">
+                    {agents.map((a) => {
+                      const visId = `mcp-${s.id}-agent-${a.key}`;
+                      return (
+                        <div key={a.key} className="flex items-center gap-2 text-sm">
+                          <Checkbox
+                            id={visId}
+                            onClick={(e) => e.stopPropagation()}
+                            checked={(visibility[s.id] ?? []).includes(a.id)}
+                            onCheckedChange={() => void toggleVisibility(s.id, a.id, a.name)}
+                          />
+                          <Label
+                            htmlFor={visId}
+                            onClick={(e) => e.stopPropagation()}
+                            className="cursor-pointer font-normal text-sm"
+                          >
+                            {a.name}
+                          </Label>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            </CardContent>
-          </Card>
-        ))}
+              </CardContent>
+            </Card>
+          );
+        })}
       </div>
 
       <Sheet open={open} onOpenChange={setOpen}>

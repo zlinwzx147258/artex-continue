@@ -12,13 +12,15 @@ import (
 )
 
 // On hitting MaxTurns with a Settlement configured, the loop injects the wrap-up
-// prompt, hides DisabledTools during wrap-up, and finishes with the ORIGINAL
+// prompt, keeps req.Tools schema-stable for KV prefix caching (F405) while
+// blocking DisabledTools at execution time, and finishes with the ORIGINAL
 // budget reason (not ReasonCompleted).
 func TestSettlementOnBudgetHit(t *testing.T) {
 	var toolsSeen [][]string
 	turns := [][]llm.StreamEvent{
 		toolTurn("a", "Bash", `{"command":"echo 1"}`), // turn 1 → hits MaxTurns=1
-		textTurn("已写回事实并总结"),                          // settlement turn → natural stop
+		toolTurn("b", "Bash", `{"command":"echo 2"}`), // settlement turn 1 → Bash must be blocked at runtime
+		textTurn("已写回事实并总结"),                          // settlement turn 2 → natural stop
 	}
 	call := func(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 		names := make([]string, 0, len(req.Tools))
@@ -50,15 +52,23 @@ func TestSettlementOnBudgetHit(t *testing.T) {
 		t.Fatalf("reason=%v, want ReasonMaxTurns（收尾后仍报原预算 reason）", term.Reason)
 	}
 	found := false
+	blockedBash := false
 	for _, m := range term.Messages {
 		for _, c := range m.Content {
 			if strings.Contains(c.Text, "SETTLE_NOW") {
 				found = true
 			}
+			if c.Type == llm.BlockToolResult && c.ToolUseID == "b" && c.IsError &&
+				len(c.Content) > 0 && strings.Contains(c.Content[0].Text, "not permitted") {
+				blockedBash = true
+			}
 		}
 	}
 	if !found {
 		t.Fatalf("收尾提示未被注入到对话")
+	}
+	if !blockedBash {
+		t.Fatalf("收尾阶段调用 DisabledTools(Bash) 必须在执行时被拦截")
 	}
 	if len(toolsSeen) < 2 {
 		t.Fatalf("应至少 2 次模型调用(主+收尾)，得 %d", len(toolsSeen))
@@ -66,8 +76,10 @@ func TestSettlementOnBudgetHit(t *testing.T) {
 	if !contains(toolsSeen[0], "Bash") {
 		t.Fatalf("主阶段应能看到 Bash: %v", toolsSeen[0])
 	}
-	if contains(toolsSeen[1], "Bash") {
-		t.Fatalf("收尾阶段应屏蔽 Bash: %v", toolsSeen[1])
+	// F405: req.Tools must stay schema-stable across settlement entry so offset-0
+	// tools prefix stays 100% KV-cache identical (runtime blocks execution above).
+	if !contains(toolsSeen[1], "Bash") {
+		t.Fatalf("F405: 收尾阶段 req.Tools 应保持稳定以命中前缀缓存，实际=%v", toolsSeen[1])
 	}
 }
 

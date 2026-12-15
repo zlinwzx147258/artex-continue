@@ -215,6 +215,10 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// noProxy holds the normalized NO_PROXY exclusion list honored by
+	// SetUpstreamProxy so loopback targets (and configured exclusions) dial
+	// directly instead of looping into an upstream egress proxy.
+	noProxy atomic.Pointer[string]
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -267,7 +271,22 @@ func Open(dir, addr string) (*Traffic, error) {
 		if err := t.checkUpstreamTarget(req); err != nil {
 			return nil, err
 		}
-		return t.upstream.Load(), nil
+		up := t.upstream.Load()
+		if up == nil {
+			return nil, nil
+		}
+		if t.matchesUpstreamNoProxy(req) {
+			return nil, nil
+		}
+		// go-mitmproxy@v1.9.2 only checks Scheme == "socks5" (its SOCKS5 dialer
+		// already passes hostnames remotely like socks5h). Map socks5h -> socks5
+		// so go-mitmproxy dials via SOCKS5 rather than HTTP proxy framing.
+		if up.Scheme == "socks5h" {
+			cp := *up
+			cp.Scheme = "socks5"
+			return &cp, nil
+		}
+		return up, nil
 	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
@@ -381,15 +400,65 @@ func hostOnly(hostport string) string {
 	return strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
 }
 
+// checkBlockedLoopbackTarget refuses any request targeting an address registered
+// via safedial.SetBlockedLoopbackAddrs (e.g. Mihomo External Controller) even
+// under default ModeSensitive or ARTEX_EGRESS_ALLOW_SENSITIVE.
+func checkBlockedLoopbackTarget(req *http.Request, raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if safedial.IsBlockedLoopbackAddr(raw) {
+		return fmt.Errorf("safedial: refusing blocked loopback endpoint %s", raw)
+	}
+	if _, _, err := net.SplitHostPort(raw); err != nil && req != nil && req.URL != nil && req.URL.Scheme != "" {
+		if safedial.IsBlockedLoopbackAddr(req.URL.Scheme + "://" + raw) {
+			return fmt.Errorf("safedial: refusing blocked loopback endpoint %s", raw)
+		}
+	}
+	return nil
+}
+
+// targetPort extracts an explicit or scheme-implied TCP port for raw host[:port].
+func targetPort(req *http.Request, raw string) string {
+	if _, port, err := net.SplitHostPort(strings.TrimSpace(raw)); err == nil && port != "" {
+		return port
+	}
+	if req != nil && req.URL != nil {
+		switch strings.ToLower(req.URL.Scheme) {
+		case "http", "ws":
+			return "80"
+		case "https", "wss":
+			return "443"
+		}
+	}
+	return ""
+}
+
 // checkUpstreamTarget enforces safedial.Posture() on every upstream request
 // leaving go-mitmproxy (plain HTTP, HTTPS MITM, HTTPS passthrough, WS/WSS).
 // Uses safedial.Posture() (ModeSensitive by default) so RFC1918/loopback lab
 // targets remain reachable in Security Mode unless ARTEX_EGRESS_STRICT=1.
+// Blocked loopback endpoints (e.g. Mihomo External Controller) are ALWAYS refused.
 func (t *Traffic) checkUpstreamTarget(req *http.Request) error {
-	if req == nil || safedial.AllowSensitive() {
+	if req == nil {
+		return nil
+	}
+	if req.URL != nil && req.URL.Host != "" {
+		if err := checkBlockedLoopbackTarget(req, req.URL.Host); err != nil {
+			return err
+		}
+	}
+	if req.Host != "" {
+		if err := checkBlockedLoopbackTarget(req, req.Host); err != nil {
+			return err
+		}
+	}
+	if safedial.AllowSensitive() {
 		return nil
 	}
 	mode := safedial.Posture()
+	willDialDirect := t.upstream.Load() == nil || t.matchesUpstreamNoProxy(req)
 	checked := make(map[string]struct{}, 2)
 	checkOne := func(raw string) error {
 		raw = strings.TrimSpace(raw)
@@ -404,13 +473,17 @@ func (t *Traffic) checkUpstreamTarget(req *http.Request) error {
 			return nil
 		}
 		checked[host] = struct{}{}
+		if err := safedial.CheckTarget(raw, mode); err != nil {
+			return err
+		}
 		if err := safedial.CheckTarget(host, mode); err != nil {
 			return err
 		}
-		// When dialing directly (no upstream proxy), also resolve hostnames and
-		// refuse any blocked IP (e.g. cloud metadata aliases or localhost under
-		// ModeStrict) since go-mitmproxy's internal net.Dialer has no Control hook.
-		if t.upstream.Load() != nil || net.ParseIP(host) != nil {
+		// When dialing directly (no upstream proxy, or bypassed via NO_PROXY),
+		// also resolve hostnames and refuse any blocked IP (e.g. cloud metadata
+		// aliases, blocked loopback controller ports, or localhost under ModeStrict)
+		// since go-mitmproxy's internal net.Dialer has no Control hook.
+		if !willDialDirect || net.ParseIP(host) != nil {
 			return nil
 		}
 		ctx := req.Context()
@@ -423,7 +496,11 @@ func (t *Traffic) checkUpstreamTarget(req *http.Request) error {
 		if err != nil {
 			return nil // let go-mitmproxy's own dial surface resolution failures
 		}
+		port := targetPort(req, raw)
 		for _, ip := range ips {
+			if port != "" && safedial.IsBlockedLoopbackAddr(net.JoinHostPort(ip.IP.String(), port)) {
+				return fmt.Errorf("safedial: refusing blocked loopback endpoint %s (%s:%s)", raw, ip.IP, port)
+			}
 			if safedial.Blocked(ip.IP, mode) {
 				return fmt.Errorf("safedial: refusing %s target %s (%s) (set %s=1 to allow)",
 					mode, host, ip.IP, safedial.AllowSensitiveEnv)
@@ -454,16 +531,16 @@ func (t *Traffic) ProxyAddr() string {
 }
 
 // SetUpstreamProxy points every captured request at a global egress proxy
-// (http/https/socks5, optional user:pass in the URL). An empty raw string clears
-// it, restoring direct dialing. The change is atomic and takes effect on the next
-// connection — no restart, no proxy rebuild. go-mitmproxy dials all three schemes
-// itself, so socks5 works uniformly here regardless of the target tool.
+// (http/https/socks5/socks5h, optional user:pass in the URL). An empty raw
+// string or "direct" clears it, restoring direct dialing. The change is atomic
+// and takes effect on the next connection — no restart, no proxy rebuild.
 func (t *Traffic) SetUpstreamProxy(raw string) error {
-	if strings.TrimSpace(raw) == "" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || IsDirectSentinel(trimmed) {
 		t.upstream.Store(nil)
 		return nil
 	}
-	u, err := ValidateProxyURL(raw)
+	u, err := ValidateProxyURL(trimmed)
 	if err != nil {
 		return err
 	}
@@ -471,26 +548,35 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	return nil
 }
 
-// ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
-// user:pass), returning the parsed URL. Exposed so callers can validate a global
-// proxy before persisting it even when the traffic proxy itself is disabled.
-func ValidateProxyURL(raw string) (*url.URL, error) {
-	raw = strings.TrimSpace(raw)
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("解析代理地址 %q: %w", raw, err)
+// SetNoProxy atomically updates the NO_PROXY exclusion list honored by the
+// upstream proxy selector (mandatory loopback entries 127.0.0.1, localhost, ::1
+// are always preserved).
+func (t *Traffic) SetNoProxy(raw string) {
+	norm := NormalizeNoProxy(raw)
+	t.noProxy.Store(&norm)
+}
+
+func (t *Traffic) noProxyValue() string {
+	if p := t.noProxy.Load(); p != nil {
+		return *p
 	}
-	switch u.Scheme {
-	case "http", "https", "socks5":
-	case "":
-		return nil, fmt.Errorf("代理 %q 缺少协议(用 http://、https:// 或 socks5://)", raw)
-	default:
-		return nil, fmt.Errorf("不支持的代理协议 %q(用 http、https 或 socks5)", u.Scheme)
+	return ""
+}
+
+func (t *Traffic) matchesUpstreamNoProxy(req *http.Request) bool {
+	if req == nil {
+		return false
 	}
-	if u.Host == "" {
-		return nil, fmt.Errorf("代理 %q 缺少主机地址", raw)
+	noProxy := t.noProxyValue()
+	if req.URL != nil && req.URL.Host != "" {
+		if MatchesNoProxy(req.URL.String(), noProxy) {
+			return true
+		}
 	}
-	return u, nil
+	if req.Host != "" && MatchesNoProxy(req.Host, noProxy) {
+		return true
+	}
+	return false
 }
 
 // CACertPath returns the PEM CA cert clients must trust to verify HTTPS through

@@ -7,7 +7,10 @@
 // any model reachable through either wire format.
 package llm
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // Role identifies the author of a message.
 type Role string
@@ -183,11 +186,54 @@ func UserImage(mediaType ImageMediaType, base64Data, caption string) Message {
 type Message struct {
 	Role    Role           `json:"role"`
 	Content []ContentBlock `json:"content"`
+	// HarnessInjected marks a synthetic mid-loop RoleUser message emitted by the
+	// harness (todo reminders, skill invocations, task notifications, settlement
+	// prompts) rather than a real human turn (F405). OpenAI/DeepSeek adapters may
+	// fold pure-text HarnessInjected messages into an immediately preceding
+	// role:"tool" message so DeepSeek's drop_thinking=True does not invalidate
+	// prior <think> KV-cache prefixes.
+	HarnessInjected bool `json:"harness_injected,omitempty"`
 }
 
 // UserText builds a user message with one text block.
 func UserText(s string) Message {
 	return Message{Role: RoleUser, Content: []ContentBlock{TextBlock(s)}}
+}
+
+// HarnessUserText builds a synthetic mid-loop harness RoleUser message (e.g.
+// task notifications, settlement wrap-up prompts) marked with HarnessInjected
+// so OpenAI/DeepSeek adapters can fold it onto a preceding role:"tool" message
+// without moving last_user_idx (F405).
+func HarnessUserText(s string) Message {
+	return Message{Role: RoleUser, Content: []ContentBlock{TextBlock(s)}, HarnessInjected: true}
+}
+
+// IsHarnessInjected reports whether m is a pure-text harness-injected RoleUser
+// message eligible for folding into an immediately preceding role:"tool" message
+// on wire formats that strip reasoning across role:"user" boundaries (F405).
+// Real human turns and any message carrying images or tool blocks return false.
+func IsHarnessInjected(m Message) bool {
+	if m.Role != RoleUser || len(m.Content) == 0 {
+		return false
+	}
+	for _, b := range m.Content {
+		if b.Type != BlockText {
+			return false
+		}
+	}
+	if m.HarnessInjected || IsTodoReminder(m) {
+		return true
+	}
+	if _, ok := SkillInvocationName(m); ok {
+		return true
+	}
+	if len(m.Content) == 1 {
+		t := strings.TrimSpace(m.Content[0].Text)
+		if strings.HasPrefix(t, "<task-notification>") && strings.HasSuffix(t, "</task-notification>") {
+			return true
+		}
+	}
+	return false
 }
 
 // ToolUses returns the tool_use blocks of a message.

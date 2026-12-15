@@ -30,6 +30,9 @@ type MainAgent struct {
 	maxTurns        int                                    // max agent turns per run (0 = unlimited)
 	proxyAddr       string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert     string                                 // recording proxy's CA cert path (HTTPS verify)
+	egressProxyAddr string                                 // underlying egress proxy (for General Mode + MITM fallback)
+	noProxy         string                                 // optional extra NO_PROXY entries
+	disableEnvProxy bool                                   // explicit direct mode: strip host OS proxy env vars
 	webSearch       WebSearchOpts                          // web_search tool backend selection (off by default)
 	workDir         string                                 // shared work dir (surfaced in prompt as artifact-output target)
 	steerWork       func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
@@ -81,7 +84,29 @@ func (m *MainAgent) compactionWindow() int {
 
 // SetProxy points the main agent's WebFetch at the recording proxy plus the CA
 // cert it trusts to verify HTTPS through it (empty addr = direct).
-func (m *MainAgent) SetProxy(addr, caCert string) { m.proxyAddr, m.proxyCACert = addr, caCert }
+func (m *MainAgent) SetProxy(addr, caCert string) {
+	m.proxyAddr, m.proxyCACert = addr, caCert
+	m.egressProxyAddr, m.noProxy, m.disableEnvProxy = "", "", false
+}
+
+// SetProxyConfig configures full proxy/egress/NO_PROXY/direct settings for this main agent.
+func (m *MainAgent) SetProxyConfig(cfg ProxyConfig) {
+	m.proxyAddr = cfg.ProxyAddr
+	m.proxyCACert = cfg.ProxyCACert
+	m.egressProxyAddr = cfg.EgressProxyAddr
+	m.noProxy = cfg.NoProxy
+	m.disableEnvProxy = cfg.DisableEnvProxy
+}
+
+func (m *MainAgent) proxyConfig() ProxyConfig {
+	return ProxyConfig{
+		ProxyAddr:       m.proxyAddr,
+		ProxyCACert:     m.proxyCACert,
+		EgressProxyAddr: m.egressProxyAddr,
+		NoProxy:         m.noProxy,
+		DisableEnvProxy: m.disableEnvProxy,
+	}
+}
 
 // SetWebSearch selects the web_search backend for the main agent (off by default).
 func (m *MainAgent) SetWebSearch(o WebSearchOpts) { m.webSearch = o }
@@ -109,7 +134,7 @@ const mainAgentDefaultTmpl = `你是一个授权渗透测试系统的"主 agent"
 
 不要编造发现；只根据工具返回的真实数据回答。`
 
-func mainAgentSystem(goal, dataDir, workDir string) string {
+func mainAgentStaticSystem(goal, dataDir string) string {
 	body := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
 	// chatAttachmentSpec closes R88's 目标③ gap for THIS path specifically: the main
 	// agent is what POST /api/chat runs (server/server.go s.chat → MainAgent.Chat),
@@ -119,7 +144,11 @@ func mainAgentSystem(goal, dataDir, workDir string) string {
 	// notice the ONLY mention of the picture was in the turn itself — the standing
 	// role prompt never said an attachment could be an image. (The chat page's own
 	// conversations go through ChatAgent/chatSystem, which carries the same notice.)
-	return body + artifactSpec(workDir) + chatAttachmentSpec()
+	return body + artifactStaticSpec() + chatAttachmentSpec()
+}
+
+func mainAgentSystem(goal, dataDir, workDir string) string {
+	return mainAgentStaticSystem(goal, dataDir) + taskWorkDirSpec(workDir)
 }
 
 // Chat handles one human message and returns the assistant reply. emit, if
@@ -160,17 +189,14 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
-	var sysPrompt string
+	var staticSys string
 	if general {
-		sysPrompt = generalMainAgentSystem(goal, m.workDir, mainDir)
+		staticSys = generalMainAgentStaticSystem(goal, m.workDir)
 	} else {
-		sysPrompt = mainAgentSystem(goal, m.workDir, mainDir)
+		staticSys = mainAgentStaticSystem(goal, m.workDir)
 	}
-	system, boundary := deferredSystem(sysPrompt, def)
-	effProxyAddr, effProxyCACert := m.proxyAddr, m.proxyCACert
-	if general && effProxyCACert != "" {
-		effProxyAddr, effProxyCACert = "", ""
-	}
+	system, boundary := deferredSystemWithSuffix(staticSys, taskWorkDirSpec(mainDir), def)
+	tools, bashEnv := appendAgentNetworkTools(tools, m.proxyConfig(), general, m.webSearch)
 	opts := agentcore.Options{
 		Provider:        m.prov,
 		SystemPrompt:    system,
@@ -179,25 +205,12 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchProxy:   effProxyAddr,
-		WebFetchCACert:  effProxyCACert,
-		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
-		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:       m.webSearch.Enabled,
-		WebSearchBackend:      m.webSearch.Backend,
-		BraveSearchAPIKey:     m.webSearch.BraveKey,
-		TavilySearchAPIKey:    m.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: m.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  m.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   m.webSearch.DeepSeekModel,
-		WebSearchProxy:        m.webSearch.Proxy,
-		BashEnv:               proxyEnv(effProxyAddr, effProxyCACert), // Bash 子命令默认走代理+信任 CA
-		WorkingDir:            mainDir,                                // 本任务工作目录 <workDir>/tasks/<taskID>
-		ToolOutputDir:         cmdOutDir(mainDir),
-		MaxTurns:              m.maxTurns,                             // 0 = unlimited (configurable in agent management)
-		Compaction:            compactionConfig(m.compactionWindow()), // long chats stay within the window
-		Todos:                 actool.NewTodoStore(),                  // 会话级临时待办（TodoWrite），纯规划用，退出即丢
+		BashEnv:         bashEnv, // Bash 子命令默认走代理 + NO_PROXY + 信任 CA（或显式清空环境代理）
+		WorkingDir:      mainDir, // 本任务工作目录 <workDir>/tasks/<taskID>
+		ToolOutputDir:   cmdOutDir(mainDir),
+		MaxTurns:        m.maxTurns,                             // 0 = unlimited (configurable in agent management)
+		Compaction:      compactionConfig(m.compactionWindow()), // long chats stay within the window
+		Todos:           actool.NewTodoStore(),                  // 会话级临时待办（TodoWrite），纯规划用，退出即丢
 		// 命中预算(步数)→ SDK 跑收尾:向用户输出一句进展总结。Prompt 与收尾轮数可后台编辑(默认 10 轮)。
 		Settlement:   wrapupSettlement(agentKey, nil),
 		NonStreaming: m.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete

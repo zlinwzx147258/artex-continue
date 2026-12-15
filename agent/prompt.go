@@ -21,11 +21,19 @@ type WorkerVars struct{ ProxyAddr, WorkerName, DataDir, Now string }
 type MainVars struct{ Goal, AssetSummary, FindingsSummary, DataDir, Now string }
 type GoalsVars struct{ EngagementDescription, DataDir, Now string }
 
-// nowStr is the server-local wall-clock string exposed as the universal {{.Now}}
-// prompt variable. renderSystem runs on every agent turn/round, so this is fresh
-// each run — a prompt can subtract it from a fixed start stamp to reason about
-// elapsed time (e.g. a timed benchmark's "last N hours" window).
-func nowStr() string { return time.Now().Format("2006-01-02 15:04:05 MST") }
+// nowClock is the wall-clock source used by nowStr; overridable in tests.
+var nowClock = time.Now
+
+// nowStrAt formats t at hour granularity ("2006-01-02 15:00 MST") so custom
+// prompts referencing {{.Now}} retain hour-level elapsed-time awareness without
+// busting 100% of the LLM KV prefix cache on every turn, wake, or resume.
+func nowStrAt(t time.Time) string { return t.Format("2006-01-02 15:00 MST") }
+
+// nowStr is the server-local hour-bucketed wall-clock string exposed as the
+// universal {{.Now}} prompt variable. Coarse hour bucketing keeps SystemPrompt
+// byte-identical across turns/wakes/parallel workers within the same hour while
+// still supporting hour-scale elapsed-time reasoning.
+func nowStr() string { return nowStrAt(nowClock()) }
 
 // renderSystem returns the rendered system-prompt BODY (段 [A]) for agentKey.
 // Precedence: the DB-stored template (if any) over the built-in default template

@@ -130,21 +130,21 @@ func CodeTailForAgent(agentKey string, opts CodeTailOptions) string {
 	case "goals":
 		return strings.TrimLeft(goalsScopeTail, "\n")
 	case "planner":
-		return strings.TrimLeft(artifactSpec(workDir)+taskAttachmentSpec(), "\n")
+		return strings.TrimLeft(artifactStaticSpec()+taskAttachmentSpec()+taskWorkDirSpec(workDir), "\n")
 	case "worker":
-		return strings.TrimLeft(workerTrafficBlock(opts.TrafficRecording)+workerArtifactSpec(runDir)+taskAttachmentSpec(), "\n")
+		return strings.TrimLeft(workerTrafficBlock(opts.TrafficRecording)+workerStaticArtifactSpec()+taskAttachmentSpec()+workerRunDirSpec(runDir), "\n")
 	case "mainagent":
-		return strings.TrimLeft(artifactSpec(workDir)+chatAttachmentSpec(), "\n")
+		return strings.TrimLeft(artifactStaticSpec()+chatAttachmentSpec()+taskWorkDirSpec(workDir), "\n")
 	case "general_goals":
 		return ""
 	case "general_planner":
-		return strings.TrimLeft(generalArtifactSpec(workDir)+taskAttachmentSpec(), "\n")
+		return strings.TrimLeft(generalArtifactStaticSpec()+taskAttachmentSpec()+taskWorkDirSpec(workDir), "\n")
 	case "general_worker":
-		return strings.TrimLeft(generalWorkerArtifactSpec(runDir)+taskAttachmentSpec(), "\n")
+		return strings.TrimLeft(generalWorkerStaticArtifactSpec()+taskAttachmentSpec()+generalWorkerRunDirSpec(runDir), "\n")
 	case "general_mainagent":
-		return strings.TrimLeft(generalArtifactSpec(workDir)+chatAttachmentSpec(), "\n")
+		return strings.TrimLeft(generalArtifactStaticSpec()+chatAttachmentSpec()+taskWorkDirSpec(workDir), "\n")
 	default:
-		return strings.TrimLeft(chatWorkDirSpec(sessDir)+chatAttachmentSpec(), "\n")
+		return strings.TrimLeft(chatStaticWorkDirSpec()+chatAttachmentSpec()+chatSessionWorkDirLine(sessDir), "\n")
 	}
 }
 

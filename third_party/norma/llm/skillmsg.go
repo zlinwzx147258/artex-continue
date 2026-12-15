@@ -43,7 +43,7 @@ func SkillInvocationMessage(name, path, body string) Message {
 	}
 	b.WriteString(body)
 	b.WriteString(skillFooter)
-	return Message{Role: RoleUser, Content: []ContentBlock{TextBlock(b.String())}}
+	return Message{Role: RoleUser, Content: []ContentBlock{TextBlock(b.String())}, HarnessInjected: true}
 }
 
 // SkillInvocationName reports whether m is a skill-invocation message and, if so,
@@ -83,5 +83,5 @@ func TruncateSkillMessage(m Message, maxChars int) Message {
 	if len(head) > maxChars {
 		head = head[:maxChars]
 	}
-	return Message{Role: m.Role, Content: []ContentBlock{TextBlock(head + skillTruncNote + skillFooter)}}
+	return Message{Role: m.Role, Content: []ContentBlock{TextBlock(head + skillTruncNote + skillFooter)}, HarnessInjected: m.HarnessInjected}
 }

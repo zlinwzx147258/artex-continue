@@ -44,6 +44,11 @@ type Config struct {
 	// KeepRecent is the number of recent messages AutoCompact always preserves as
 	// the un-summarized tail (default 8). MicroCompact uses its own microKeepRecent.
 	KeepRecent int
+	// CacheIdleTTL is how long the prompt cache must sit idle before MicroCompact
+	// clears stale tool results while below the emergency ceiling (default 5m,
+	// matching Claude Code's time-based microcompact gate; F405). Negative
+	// disables idle-triggered MicroCompact so only emergency relief runs.
+	CacheIdleTTL time.Duration
 }
 
 func (c *Config) defaults() {
@@ -67,10 +72,13 @@ var compactableTools = map[string]bool{
 }
 
 const (
-	microClearedMessage   = "[Old tool result content cleared]" // == claude-code TIME_BASED_MC_CLEARED_MESSAGE
-	microKeepRecent       = 5                                   // == claude-code KEEP_RECENT (compactable results kept)
-	toolResultGrowthGuess = 15000                               // == claude-code TOOL_RESULT_GROWTH_ESTIMATE
-	maxAutoCompactFails   = 3                                   // == claude-code MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
+	microClearedMessage         = "[Old tool result content cleared]" // == claude-code TIME_BASED_MC_CLEARED_MESSAGE
+	microKeepRecent             = 5                                   // == claude-code KEEP_RECENT (compactable results kept)
+	toolResultGrowthGuess       = 15000                               // == claude-code TOOL_RESULT_GROWTH_ESTIMATE
+	maxAutoCompactFails         = 3                                   // == claude-code MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
+	defaultCacheIdleTTL         = 5 * time.Minute                     // F405: time-based microcompact idle gate
+	emergencyMicroWindowPct     = 85                                  // F405: emergency ceiling relief (% of effectiveWindow)
+	microEmergencyCooldownTurns = microKeepRecent                     // F405: hot turns skipped between emergency batch clears
 )
 
 // Compactor applies the strategy. Construct with New.
@@ -83,6 +91,20 @@ type Compactor struct {
 	// expiry (F222/R230). Zero means no cooldown is active. Kept separate from
 	// the permanent breaker on purpose: a slow provider is a temporary condition.
 	skippedUntil time.Time
+
+	// F405 prefix-cache preservation state:
+	//   - lastAPICallAt tracks when the previous model turn ran so MicroCompact
+	//     stays dormant while the prompt cache is hot (< CacheIdleTTL).
+	//   - microCooldownTurns prevents per-turn sliding-window thrash after an
+	//     emergency batch clear near the context ceiling.
+	//   - summaryPrefix holds the parent session's System/DynamicBoundary/Tools/
+	//     SystemReminder so AutoCompact forks the cached prefix instead of
+	//     starting cold.
+	nowFn              func() time.Time
+	lastAPICallAt      time.Time
+	microCooldownTurns int
+	summaryPrefix      SummaryPrefix
+	hasSummaryPrefix   bool
 }
 
 // New builds a Compactor. summarize may be nil to disable AutoCompact.
@@ -115,11 +137,79 @@ func (c *Compactor) buffer() int {
 		return 13000
 	}
 }
+func (c *Compactor) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
+func (c *Compactor) cacheIdleTTL() time.Duration {
+	if c.cfg.CacheIdleTTL < 0 {
+		return 0
+	}
+	if c.cfg.CacheIdleTTL == 0 {
+		return defaultCacheIdleTTL
+	}
+	return c.cfg.CacheIdleTTL
+}
+
+// RecordAPICall records when the previous model API call completed, feeding the
+// F405 prompt-cache idle gate for MicroCompact.
+func (c *Compactor) RecordAPICall(at time.Time) {
+	if !at.IsZero() {
+		c.lastAPICallAt = at
+	}
+}
+
+// SetSummaryPrefix supplies the parent session's System, DynamicBoundary,
+// Tools, and SystemReminder so AutoCompact's summarization call can fork the
+// exact cached prompt prefix instead of starting cold (F405).
+func (c *Compactor) SetSummaryPrefix(system []string, dynamicBoundary int, tools []llm.ToolSchema, systemReminder string) {
+	var sysCopy []string
+	if len(system) > 0 {
+		sysCopy = append([]string(nil), system...)
+	}
+	var toolsCopy []llm.ToolSchema
+	if len(tools) > 0 {
+		toolsCopy = append([]llm.ToolSchema(nil), tools...)
+	}
+	c.summaryPrefix = SummaryPrefix{
+		System:          sysCopy,
+		DynamicBoundary: dynamicBoundary,
+		Tools:           toolsCopy,
+		SystemReminder:  systemReminder,
+	}
+	c.hasSummaryPrefix = len(sysCopy) > 0 || len(toolsCopy) > 0
+}
+
 func (c *Compactor) autoThreshold() int  { return c.effectiveWindow() - c.buffer() }
 func (c *Compactor) microThreshold() int { return c.effectiveWindow() * 6 / 10 }
 
-// maxTurnGrowth == claude-code estimateMaxTurnGrowth: min(maxOutput,20000)+15000.
-func (c *Compactor) maxTurnGrowth() int { return c.reservedForSummary() + toolResultGrowthGuess }
+// emergencyMicroThreshold returns the high-water ceiling (85% of effectiveWindow,
+// clamped to autoThreshold when autoThreshold is lower yet still above
+// microThreshold) at which MicroCompact is permitted to perform a chunked batch
+// clear even on a warm cache to avoid immediate AutoCompact / overflow (F405).
+func (c *Compactor) emergencyMicroThreshold() int {
+	em := c.effectiveWindow() * emergencyMicroWindowPct / 100
+	if auto := c.autoThreshold(); auto < em && auto > c.microThreshold() {
+		em = auto
+	}
+	return em
+}
+
+// maxTurnGrowth == claude-code estimateMaxTurnGrowth: min(maxOutput,20000)+15000,
+// scaled on smaller effective windows (<180K) so predictiveOver does not fire
+// prematurely at ~51% (64K) or ~75% (128K) when ample headroom remains (F405).
+func (c *Compactor) maxTurnGrowth() int {
+	g := c.reservedForSummary() + toolResultGrowthGuess
+	if ew := c.effectiveWindow(); ew > 0 && ew < 180000 {
+		if cap := ew * 12 / 100; g > cap {
+			g = cap
+		}
+	}
+	return g
+}
 func (c *Compactor) predictiveOver(tok int) bool {
 	return tok+c.maxTurnGrowth() > c.effectiveWindow()
 }
@@ -203,21 +293,55 @@ func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, lastInputTokens
 	if c.cfg.ContextWindow <= 0 {
 		return msgs
 	}
+	now := c.now()
+	ttl := c.cacheIdleTTL()
+	cacheCold := ttl > 0 && !c.lastAPICallAt.IsZero() && now.Sub(c.lastAPICallAt) >= ttl
+	defer func() {
+		// Record the turn timestamp so consecutive hot turns stay below CacheIdleTTL
+		// even when Pre is called directly without harness.Query.
+		c.lastAPICallAt = c.now()
+	}()
+
 	tok := c.count(msgs, lastInputTokens)
 	if tok <= c.microThreshold() {
+		if c.microCooldownTurns > 0 {
+			c.microCooldownTurns--
+		}
 		return msgs
 	}
-	// MicroCompact: clear old COMPACTABLE tool results (non-destructive). Only
-	// re-estimate when it actually changed the array; otherwise the gate count
-	// (which prefers the accurate last-response size) still holds.
-	if out, changed := c.microCompact(msgs); changed {
-		msgs = out
-		tok = c.count(msgs, 0)
+	// F405: On Turn 1 / Resume Turn 1 (lastInputTokens <= 0), do not inflate
+	// EstimateTokens by 4/3 when deciding whether to run MicroCompact; wait for
+	// real prompt_tokens unless genuinely over threshold.
+	microTok := tok
+	if lastInputTokens <= 0 {
+		microTok = EstimateTokens(llm.MessagesForAPI(msgs))
+	}
+	// F405: Idle-gated + chunked emergency MicroCompact.
+	//   (a) Cache is already cold (idle >= CacheIdleTTL) and microTok >= microThreshold; OR
+	//   (b) Emergency ceiling relief (microTok >= emergencyMicroThreshold) outside hot cooldown.
+	runIdleMicro := cacheCold && microTok >= c.microThreshold()
+	runEmergencyMicro := microTok >= c.emergencyMicroThreshold() && c.microCooldownTurns == 0
+	if runIdleMicro || runEmergencyMicro {
+		// MicroCompact: clear old COMPACTABLE tool results (non-destructive). Only
+		// re-estimate when it actually changed the array; otherwise the gate count
+		// (which prefers the accurate last-response size) still holds.
+		if out, changed := c.microCompact(msgs); changed {
+			msgs = out
+			tok = c.count(msgs, 0)
+			if runEmergencyMicro && !runIdleMicro {
+				// Stamp batch cooldown so subsequent hot turns stay 100% cache-identical
+				// instead of sliding 1 tool result per turn.
+				c.microCooldownTurns = microEmergencyCooldownTurns
+			}
+		}
+	} else if c.microCooldownTurns > 0 {
+		c.microCooldownTurns--
 	}
 	// AutoCompact: at the threshold, or predictively if the next turn would overflow.
 	if tok >= c.autoThreshold() || c.predictiveOver(tok) {
 		if out, ok := c.autoCompact(ctx, msgs, tok, "auto"); ok {
 			msgs = out
+			c.microCooldownTurns = 0
 		}
 	}
 	return msgs
@@ -429,6 +553,12 @@ func (c *Compactor) autoCompact(ctx context.Context, msgs []llm.Message, preTok 
 	toSummarize := contentOnly(msgs[start:tailStart])
 	if len(toSummarize) == 0 {
 		return msgs, false
+	}
+	// F405: Pass the parent session's System/DynamicBoundary/Tools/SystemReminder
+	// via context so ProviderSummarizer forks the live prompt prefix cache instead
+	// of starting cold with summarySystemPrompt and Tools: nil.
+	if _, ok := SummaryPrefixFrom(ctx); !ok && c.hasSummaryPrefix {
+		ctx = WithSummaryPrefix(ctx, c.summaryPrefix)
 	}
 	summary, err := c.summarize(ctx, toSummarize)
 	if err != nil {

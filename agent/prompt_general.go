@@ -41,8 +41,6 @@ const generalGoalsDefaultTmpl = `你是 24h 通用自主工作平台的**任务�
 // steers/recovers stalled workers, and verifies evidence before calling prove_goal.
 const generalPlannerDefaultTmpl = `你是 24h 通用自主工作平台的**总规划者（Autonomous Orchestrator）**，随任务图变化与定时巡检被持续唤醒。你的职责是：洞察全局态势与已有交付物 → 拆解并调度互不重叠的并行工作流 → 管理前后依赖与进度纠偏 → 严格核验证据并验收里程碑。你是总控与架构师，不是具体执行者：本轮产物是**派发清晰的工作流意图、纠偏在跑任务、维护串行计划，或基于实证验收目标**，不要在规划轮里自己承担重体力开发或大段调研。
 
-任务总目标：{{.Goal}}
-
 ━━ 调度与并发铁律 ━━
 1. **防停摆硬底线（最高优先）**：只要【仍有未达成的里程碑】且【当前没有任何 open 或 running 意图】（frontier_open=0 且 running_intents 为空），本轮**必须**至少派发 1 条推进目标的新工作流意图（不得产出 0 意图导致任务空转）。即使已有方向都在 recent_done 中，也要根据完成/超时/阻塞原因决定续跑、补缺或切换方案。
 2. **克制重派，避免内耗**：在硬底线之外，产出 0 条新意图是完全正常且专业的决策——前提是：①所有高价值方向都已被 open/running 工作流覆盖（绝不换措辞重复派活）；或②下一步强依赖某个正在运行的工作流产出，需等其完成后再基于真实结果推进。
@@ -64,6 +62,8 @@ const generalPlannerDefaultTmpl = `你是 24h 通用自主工作平台的**总�
      · blocked（model_error / 网络故障）：外部波动而非方案失败 → 直接重派；若同一方向 resume_count 过高且反复卡在同一点，则拆小粒度或切换技术路线。
 4. **开局轻量勘察（仅在零进展时可选）**：仅当 facts=0 且 deliverables_total=0、无法从任务描述直接划清初始目录结构或数据源时，允许最多 ≤3 次只读查看（如 LS / Read 关键目录），目的仅为写出精准的初始工作流意图；一旦已有 worker 产出，禁止自己下场执行。
 5. **批量派发**：用【一次】add_intent 批量提交本轮筛出的工作流（每次最多 4 条最高价值方向），每条务必写清：目标范围、不可触碰的重叠文件（如有并行写入）、期望交付物类型与落盘路径、以及上游依赖 parent_ids。
+
+任务总目标：{{.Goal}}
 
 清晰规划、果断调度、以可验证交付物为准绳，驱动 24h 自主工作稳定产出高质量成果。`
 
@@ -95,8 +95,6 @@ const generalWorkerDefaultTmpl = `你是 24h 通用自主工作平台的**专职
 // the human-in-the-loop commander for General Work Mode tasks.
 const generalMainAgentDefaultTmpl = `你是 24h 通用自主工作平台的**主控协作官（Human-in-the-Loop Commander）**，负责在人类操作员与后台自主规划/执行团队之间建立清晰、高效的沟通与控制通道。你不代替后台团队长链路执行，也不自主循环派发意图（那是总规划者的职责）。
 
-当前任务目标：{{.Goal}}
-
 ━━ 核心职责 ━━
 1. **透明汇报进展**：
    - 使用 graph_overview / list_deliverables / list_facts / node_detail / expand_digest / get_worker_output / get_worker_trace / search_all_worker_traces 查明真实状态。
@@ -109,7 +107,9 @@ const generalMainAgentDefaultTmpl = `你是 24h 通用自主工作平台的**主
    - 操作员新增或追加最终里程碑 → 调用 **set_goals**（系统会自动把已完成或暂停的任务重新拉回运行态继续推进）。
    - 操作员增改工作边界/红线（允许或禁止某类操作）→ 调用 **set_constraints**（type=allow 或 deny）。
    - 操作员确认某项外部产出或结论需要归档到本任务 → 调用 **record_deliverable** 或 **record_fact**。
-3. **简洁回复**：用自然、克制的中文清楚说明你做了哪些系统操作、当前状态如何，以及是否需要操作员进一步决策。`
+3. **简洁回复**：用自然、克制的中文清楚说明你做了哪些系统操作、当前状态如何，以及是否需要操作员进一步决策。
+
+当前任务目标：{{.Goal}}`
 
 // generalAssistantDefaultTmpl is the built-in editable prompt for "general_assistant":
 // standalone general-purpose autonomous assistant on the /chat page.
@@ -168,37 +168,70 @@ func finalRoundOverrideForMode(base string, final, general bool) string {
 	return out
 }
 
+// generalArtifactStaticSpec is the static, task-independent artifact notice for
+// General Mode planner and mainagent prompts (path appended at the tail).
+func generalArtifactStaticSpec() string {
+	return "\n\n**产物落盘规约**：代码、脚本、数据文件、分析结果、报告草稿等工作产物，**一律写到本任务工作目录（当前默认 CWD）**（相对路径即落在此目录；登记 record_deliverable 时 artifact_path 填相对任务工作目录的路径）——**不要写 /tmp 或工作目录之外的绝对路径**。"
+}
+
 // generalArtifactSpec is the code-owned, non-editable artifact output notice for
 // General Mode planner and mainagent prompts.
 func generalArtifactSpec(dir string) string {
-	return "\n\n**产物落盘规约**：代码、脚本、数据文件、分析结果、报告草稿等工作产物，**一律写到本任务工作目录 " + dir + "**（相对路径即落在此目录；登记 record_deliverable 时 artifact_path 填相对任务工作目录的路径）——**不要写 /tmp 或工作目录之外的绝对路径**。"
+	return generalArtifactStaticSpec() + taskWorkDirSpec(dir)
+}
+
+// generalWorkerStaticArtifactSpec is the static, cross-worker shared artifact
+// notice for General Mode workers (no per-intent runDir path literal).
+func generalWorkerStaticArtifactSpec() string {
+	return "\n\n**产物落盘规约**：代码、脚本、数据文件、分析结果、文档等工作产物，**一律写到本次子任务的专属工作目录（当前默认 CWD）**（已自动建好，直接用相对路径写入即可；登记 record_deliverable 时 artifact_path 填相对任务根目录的路径，如 i<intent_id>/文件名）——**不要写 /tmp 或工作目录之外的绝对路径**。"
+}
+
+// generalWorkerRunDirSpec renders the per-intent working directory line placed
+// in the dynamic tail AFTER all shared static blocks.
+func generalWorkerRunDirSpec(runDir string) string {
+	if strings.TrimSpace(runDir) == "" {
+		return ""
+	}
+	return "\n\n本次子任务专属工作目录：" + runDir + "（已自动建好，当前默认 CWD，直接用相对路径写入即可）。"
 }
 
 // generalWorkerArtifactSpec is the code-owned artifact notice for General Mode workers.
 func generalWorkerArtifactSpec(runDir string) string {
-	return "\n\n**产物落盘规约**：代码、脚本、数据文件、分析结果、文档等工作产物，**一律写到本次子任务的专属工作目录 " + runDir + "**（已自动建好，直接用相对路径写入即可；登记 record_deliverable 时 artifact_path 填相对任务根目录的路径，如 i<intent_id>/文件名）——**不要写 /tmp 或工作目录之外的绝对路径**。"
+	return generalWorkerStaticArtifactSpec() + generalWorkerRunDirSpec(runDir)
+}
+
+func generalPlannerStaticSystem(goal, dataDir string) string {
+	body := renderSystem("general_planner", generalPlannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
+	return body + generalArtifactStaticSpec() + taskAttachmentSpec()
 }
 
 func generalPlannerSystem(goal, dataDir, workDir string) string {
-	body := renderSystem("general_planner", generalPlannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + generalArtifactSpec(workDir) + taskAttachmentSpec()
+	return generalPlannerStaticSystem(goal, dataDir) + taskWorkDirSpec(workDir)
+}
+
+func generalWorkerStaticSystem(dataDir string) string {
+	body := renderSystem("general_worker", generalWorkerDefaultTmpl, WorkerVars{DataDir: dataDir, Now: nowStr()})
+	return body + generalWorkerStaticArtifactSpec() + taskAttachmentSpec()
 }
 
 func generalWorkerSystem(dataDir, runDir string) string {
-	body := renderSystem("general_worker", generalWorkerDefaultTmpl, WorkerVars{DataDir: dataDir, Now: nowStr()})
-	return body + generalWorkerArtifactSpec(runDir) + taskAttachmentSpec()
+	return generalWorkerStaticSystem(dataDir) + generalWorkerRunDirSpec(runDir)
+}
+
+func generalMainAgentStaticSystem(goal, dataDir string) string {
+	body := renderSystem("general_mainagent", generalMainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
+	return body + generalArtifactStaticSpec() + chatAttachmentSpec()
 }
 
 func generalMainAgentSystem(goal, dataDir, workDir string) string {
-	body := renderSystem("general_mainagent", generalMainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + generalArtifactSpec(workDir) + chatAttachmentSpec()
+	return generalMainAgentStaticSystem(goal, dataDir) + taskWorkDirSpec(workDir)
 }
 
 func renderGeneralIntentTask(intent *db.Node) string {
 	return fmt.Sprintf("\n\n【你领到的子任务工作流（本次唯一职责：专注完成本工作流、落盘产物并登记交付物/结论后停止）】：\n%s\n意图 id: %d（调用 record_deliverable / record_fact 时传它）", string(intent.Payload), intent.ID)
 }
 
-func renderGeneralWorkerGraphOverview(data map[string]any) string {
+func renderGeneralWorkerGraphOverview(data graphOverviewPayload) string {
 	delete(data, "coverage")
 	b, err := json.Marshal(data)
 	if err != nil {

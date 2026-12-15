@@ -8,6 +8,7 @@ import (
 
 	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/harness"
 )
 
 // conversationIDFromSession extracts the numeric id from a "conv-<n>" session id.
@@ -38,5 +39,8 @@ func attachSideCapture(ctx context.Context, opts *agentcore.Options) context.Con
 		return ctx
 	}
 	ctx, opts.Deps = sidequestion.Attach(ctx, p, opts.Deps, opts.Provider)
+	if _, ok := opts.Compactor.(harness.ContextView); ok {
+		sidequestion.MarkProjected(ctx)
+	}
 	return ctx
 }

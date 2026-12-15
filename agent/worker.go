@@ -7,12 +7,14 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -40,16 +42,40 @@ import (
 // tool)，因此每次搜索会消耗一次模型调用，且搜索请求由 DeepSeek 服务端发出——
 // 不经过本机 Proxy，也不会进流量留痕。
 type WebSearchOpts struct {
-	Enabled   bool
-	Backend   string
-	BraveKey  string
-	TavilyKey string
-	Proxy     string
+	Enabled         bool
+	Backend         string
+	BraveKey        string
+	TavilyKey       string
+	Proxy           string
+	NoProxy         string
+	DisableEnvProxy bool
 	// DeepSeek* 来自当前激活的 LLM 配置(仅 anthropic 格式的 DeepSeek 官方端点)，
 	// 不单独配置，随 LLM 配置切换而变。
 	DeepSeekBaseURL string
 	DeepSeekAPIKey  string
 	DeepSeekModel   string
+}
+
+// ProxyConfig configures full egress / MITM proxy wiring for Worker, ChatAgent,
+// MainAgent, and Planner.
+type ProxyConfig struct {
+	// ProxyAddr is the primary proxy URL (recording MITM proxy when capture is on,
+	// or the egress proxy directly when capture is off; "" or "direct" = direct).
+	ProxyAddr string
+	// ProxyCACert is the PEM CA certificate path for the local MITM recording proxy.
+	// Non-empty ONLY when ProxyAddr is the MITM recorder.
+	ProxyCACert string
+	// EgressProxyAddr is the underlying egress proxy (e.g. Mihomo or manual
+	// global_proxy). Used when General Mode skips MITM capture and as WebFetch's
+	// MITM error fallback so real host IP is never leaked.
+	EgressProxyAddr string
+	// NoProxy carries optional extra NO_PROXY entries (loopback 127.0.0.1,
+	// localhost, ::1 are always included automatically via traffic.NormalizeNoProxy).
+	NoProxy string
+	// DisableEnvProxy marks explicit direct mode: when no proxy is active,
+	// WebFetch sets Transport.Proxy = nil and BashEnv explicitly clears
+	// HTTP(S)_PROXY / ALL_PROXY so stray host OS env vars cannot hijack requests.
+	DisableEnvProxy bool
 }
 
 type Worker struct {
@@ -61,6 +87,9 @@ type Worker struct {
 	workDir         string
 	proxyAddr       string
 	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
+	egressProxyAddr string            // underlying Mihomo/manual egress proxy (for General Mode + MITM fallback)
+	noProxy         string            // optional extra NO_PROXY entries
+	disableEnvProxy bool              // explicit direct mode: strip host OS proxy env vars
 	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
 	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
 	window          int               // context window in tokens (for compaction)
@@ -275,10 +304,102 @@ func (w *Worker) compactionWindow() int {
 // SetProxy configures the recording proxy address that workers route target
 // traffic through, plus the CA cert path WebFetch trusts to verify HTTPS through
 // that MITM proxy. Empty addr disables the hint.
-func (w *Worker) SetProxy(addr, caCert string) { w.proxyAddr, w.proxyCACert = addr, caCert }
+func (w *Worker) SetProxy(addr, caCert string) {
+	w.proxyAddr, w.proxyCACert = addr, caCert
+	w.egressProxyAddr, w.noProxy, w.disableEnvProxy = "", "", false
+}
+
+// SetProxyConfig configures full proxy/egress/NO_PROXY/direct settings for this worker.
+func (w *Worker) SetProxyConfig(cfg ProxyConfig) {
+	w.proxyAddr = cfg.ProxyAddr
+	w.proxyCACert = cfg.ProxyCACert
+	w.egressProxyAddr = cfg.EgressProxyAddr
+	w.noProxy = cfg.NoProxy
+	w.disableEnvProxy = cfg.DisableEnvProxy
+}
+
+func (w *Worker) proxyConfig() ProxyConfig {
+	return ProxyConfig{
+		ProxyAddr:       w.proxyAddr,
+		ProxyCACert:     w.proxyCACert,
+		EgressProxyAddr: w.egressProxyAddr,
+		NoProxy:         w.noProxy,
+		DisableEnvProxy: w.disableEnvProxy,
+	}
+}
 
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
+
+// resolveAgentProxy computes the effective WebFetch/Bash proxy parameters for an
+// agent run. In General Mode (or general_* ChatAgent), MITM capture is bypassed
+// while preserving EgressProxyAddr (Mihomo / global_proxy) instead of wiping
+// egress to direct (F406 C4).
+func resolveAgentProxy(cfg ProxyConfig, general bool) (effProxy, effCACert, effFallback, effNoProxy string, disableEnv bool) {
+	effProxy = strings.TrimSpace(cfg.ProxyAddr)
+	effCACert = strings.TrimSpace(cfg.ProxyCACert)
+	egress := strings.TrimSpace(cfg.EgressProxyAddr)
+	disableEnv = cfg.DisableEnvProxy
+
+	if traffic.IsDirectSentinel(effProxy) {
+		effProxy = ""
+		effCACert = ""
+		disableEnv = true
+	}
+	if traffic.IsDirectSentinel(egress) {
+		egress = ""
+	}
+	if general && effCACert != "" {
+		// General Mode never routes through the security MITM recording proxy,
+		// but still preserves the underlying Mihomo / manual global_proxy.
+		effProxy = egress
+		effCACert = ""
+	}
+	if effCACert != "" {
+		effFallback = egress
+		effNoProxy = strings.TrimSpace(cfg.NoProxy)
+	} else if effProxy != "" {
+		effNoProxy = traffic.NormalizeNoProxy(cfg.NoProxy)
+	}
+	return effProxy, effCACert, effFallback, effNoProxy, disableEnv
+}
+
+// appendAgentNetworkTools appends WebFetch (with full F406 FallbackProxy,
+// NoProxy, DisableEnvProxy support) and optional web_search to tools, and returns
+// the updated tool slice plus the matching BashEnv slice.
+func appendAgentNetworkTools(tools []actool.CoreTool, pcfg ProxyConfig, general bool, ws WebSearchOpts) ([]actool.CoreTool, []string) {
+	effProxy, effCACert, effFallback, effNoProxy, disableEnv := resolveAgentProxy(pcfg, general)
+	out := make([]actool.CoreTool, 0, len(tools)+2)
+	out = append(out, tools...)
+	out = append(out, actool.NewWebFetch(actool.WebFetchConfig{
+		Proxy:           effProxy,
+		FallbackProxy:   effFallback,
+		NoProxy:         effNoProxy,
+		DisableEnvProxy: disableEnv,
+		CACert:          effCACert,
+	}))
+	if ws.Enabled {
+		wsProxy := strings.TrimSpace(ws.Proxy)
+		wsNoProxy := strings.TrimSpace(ws.NoProxy)
+		if wsProxy != "" && !traffic.IsDirectSentinel(wsProxy) {
+			wsNoProxy = traffic.NormalizeNoProxy(wsNoProxy)
+		}
+		if wst, err := actool.NewWebSearch(actool.WebSearchConfig{
+			Backend:         ws.Backend,
+			BraveAPIKey:     ws.BraveKey,
+			TavilyAPIKey:    ws.TavilyKey,
+			DeepSeekBaseURL: ws.DeepSeekBaseURL,
+			DeepSeekAPIKey:  ws.DeepSeekAPIKey,
+			DeepSeekModel:   ws.DeepSeekModel,
+			Proxy:           ws.Proxy,
+			NoProxy:         wsNoProxy,
+			DisableEnvProxy: ws.DisableEnvProxy,
+		}); err == nil {
+			out = append(out, wst)
+		}
+	}
+	return out, proxyEnv(effProxy, effCACert, pcfg.NoProxy, disableEnv)
+}
 
 // proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
 // the egress proxy (the recording MITM when capture is on, or the global proxy
@@ -289,15 +410,30 @@ func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 // GIT_SSL_CAINFO→git, NODE_EXTRA_CA_CERTS→node; NODE_USE_ENV_PROXY makes Node 24+
 // honor the proxy vars. ALL_PROXY is set too so a socks5 egress proxy (which curl
 // only reads from ALL_PROXY, not HTTP(S)_PROXY) works in the capture-off path.
-// Empty proxyAddr → nil (direct, unchanged env).
-func proxyEnv(proxyAddr, caCert string) []string {
-	if proxyAddr == "" {
-		return nil
+// NO_PROXY/no_proxy are always populated via traffic.NormalizeNoProxy when proxying.
+// When proxyAddr is empty and explicitDirect is true (or proxyAddr == "direct"),
+// proxy env vars are explicitly cleared so host OS proxies cannot hijack children.
+func proxyEnv(proxyAddr, caCert, noProxy string, explicitDirect bool) []string {
+	proxyAddr = strings.TrimSpace(proxyAddr)
+	if traffic.IsDirectSentinel(proxyAddr) {
+		proxyAddr = ""
+		explicitDirect = true
 	}
+	if proxyAddr == "" {
+		if !explicitDirect {
+			return nil
+		}
+		return []string{
+			"HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=",
+			"http_proxy=", "https_proxy=", "all_proxy=",
+		}
+	}
+	normNoProxy := traffic.NormalizeNoProxy(noProxy)
 	env := []string{
 		"HTTP_PROXY=" + proxyAddr, "HTTPS_PROXY=" + proxyAddr,
 		"http_proxy=" + proxyAddr, "https_proxy=" + proxyAddr,
 		"ALL_PROXY=" + proxyAddr, "all_proxy=" + proxyAddr, // socks5 egress: curl reads only this
+		"NO_PROXY=" + normNoProxy, "no_proxy=" + normNoProxy,
 		"NODE_USE_ENV_PROXY=1", // Node 24+: honor HTTP(S)_PROXY in built-in fetch/http
 	}
 	if caCert != "" {
@@ -343,18 +479,50 @@ func workerTrafficBlock(recording bool) string {
 	return "\n\n**流量工具**：\n- traffic_search / traffic_get / traffic_blob：回看响应、找已访问过的资源，**先查流量、不要重复 curl 同一 URL**。traffic_search **必须指定 host**、默认只回 3 条极轻量索引(id/method/url/status/resp_len，无响应内容)，需要更多显式调大 limit；可用 body_contains 在请求/响应正文里做全文搜索(至少 3 字符，支持子串和中文，如找密码/密钥/报错/内网地址)；要看某条原文用 traffic_get(id)，其中超大正文显示为 @blob sha256:<hash>，用 traffic_blob(hash) 分段取全文。"
 }
 
+// artifactStaticSpec is the static, task-independent part of 段 [C] so
+// parallel workers and tasks share the instruction prefix before any per-task
+// or per-intent directory path diverges.
+func artifactStaticSpec() string {
+	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本任务工作目录（当前默认 CWD）**（相对路径即写在这里，也可用绝对路径）——**不要写 /tmp、不要用其它绝对路径**。"
+}
+
+// taskWorkDirSpec renders the per-task concrete working directory line appended
+// AFTER all static/shared prompt segments.
+func taskWorkDirSpec(dir string) string {
+	if strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	return "\n\n本任务工作目录：" + dir + "（当前默认 CWD，相对路径即落在这里，也可用该绝对路径）。"
+}
+
 // artifactSpec is 段 [C]: the code-owned, non-editable tail appended to every
 // pentest agent's prompt — intermediate artifacts must land in the shared work
 // dir, never /tmp. Guaranteed present regardless of how the DB body is edited.
 func artifactSpec(dir string) string {
-	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本任务工作目录 " + dir + "**（相对路径即写在这里，也可用该绝对路径）——**不要写 /tmp、不要用其它绝对路径**。"
+	return artifactStaticSpec() + taskWorkDirSpec(dir)
+}
+
+// workerStaticArtifactSpec is the static, cross-worker shared part of the
+// worker's 段 [C] (no per-intent runDir path literal, so parallel workers share
+// the exact same prefix through FindingGuidance and <available-deferred-tools>).
+func workerStaticArtifactSpec() string {
+	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本次意图的专属工作目录（当前默认 CWD）**（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）——**不要写 /tmp、不要用其它绝对路径**。"
+}
+
+// workerRunDirSpec renders the per-intent concrete run directory line appended
+// in the trailing per-intent segment AFTER all shared static blocks.
+func workerRunDirSpec(runDir string) string {
+	if strings.TrimSpace(runDir) == "" {
+		return ""
+	}
+	return "\n\n本次意图专属工作目录：" + runDir + "（已自动建好，当前默认 CWD，直接用相对路径写在这里即可）。"
 }
 
 // workerArtifactSpec is the worker's 段 [C]: its per-intent run dir is pre-created
 // by the engine (ensureRunDir), so it just writes relative paths there — no manual
 // mkdir, no cross-worker name collisions.
 func workerArtifactSpec(runDir string) string {
-	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本次意图的专属工作目录 " + runDir + "**（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）——**不要写 /tmp、不要用其它绝对路径**。"
+	return workerStaticArtifactSpec() + workerRunDirSpec(runDir)
 }
 
 // ensureRunDir builds and creates an agent's working directory under base:
@@ -374,7 +542,10 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 // cmdOutDir is the SDK large-tool-output spill dir under an agent's run dir.
 func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 
-func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
+// workerStaticSystem builds the 100% task-shared worker system prefix (no
+// per-intent runDir) so parallel workers of the same task share the full
+// tools + static system KV cache on Turn 1.
+func workerStaticSystem(proxyAddr, caCert, dataDir string) string {
 	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
@@ -382,7 +553,148 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	// taskAttachmentSpec: the worker's overview also carries the task description
 	// (graphOverviewData task.description), so the must-Read-pictures notice applies
 	// here exactly as it does for the planner.
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + taskAttachmentSpec()
+	return body + workerTrafficBlock(caCert != "") + workerStaticArtifactSpec() + taskAttachmentSpec()
+}
+
+func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
+	return workerStaticSystem(proxyAddr, caCert, dataDir) + workerRunDirSpec(runDir)
+}
+
+// stableWorkerAsset shadows db.Asset's volatile timestamp fields with omitempty
+// so marshaling target assets into a Worker's SystemPrompt stays byte-identical
+// across Resume calls even when concurrent insert_assets/enricher writes update
+// last_seen or updated_at.
+type stableWorkerAsset struct {
+	db.Asset
+	LastSeen  string `json:"last_seen,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+func stripVolatileAssetValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return stripVolatileAssetMap(tv)
+	case []any:
+		out := make([]any, len(tv))
+		for i, elem := range tv {
+			out[i] = stripVolatileAssetValue(elem)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func stripVolatileAssetMap(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if k == "last_seen" || k == "updated_at" {
+			continue
+		}
+		out[k] = stripVolatileAssetValue(v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func stripVolatileAssetMapSlice(items []map[string]any) []map[string]any {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, m := range items {
+		cleaned := stripVolatileAssetMap(m)
+		if cleaned != nil {
+			out = append(out, cleaned)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sortedInt64Copy(in []int64) []int64 {
+	if in == nil {
+		return nil
+	}
+	out := append([]int64(nil), in...)
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+func sortedStringCopy(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := append([]string(nil), in...)
+	sort.Strings(out)
+	return out
+}
+
+// marshalStableWorkerAssets canonically marshals target assets for a worker's
+// SystemPrompt: sorted deterministically by ID ascending, with volatile
+// last_seen / updated_at timestamps stripped so Resume never busts KV cache.
+func marshalStableWorkerAssets(assets []*db.Asset) ([]byte, error) {
+	items := make([]stableWorkerAsset, 0, len(assets))
+	for _, a := range assets {
+		if a == nil {
+			continue
+		}
+		cp := *a
+		cp.LastSeen = ""
+		cp.TaskIDs = sortedInt64Copy(a.TaskIDs)
+		cp.BoundDomains = sortedStringCopy(a.BoundDomains)
+		cp.RecordValue = sortedStringCopy(a.RecordValue)
+		cp.Technologies = sortedStringCopy(a.Technologies)
+		cp.OpenPorts = stripVolatileAssetMapSlice(a.OpenPorts)
+		cp.Auth = stripVolatileAssetMapSlice(a.Auth)
+		cp.Params = stripVolatileAssetMapSlice(a.Params)
+		cp.Extra = stripVolatileAssetMap(a.Extra)
+		items = append(items, stableWorkerAsset{Asset: cp})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].ID < items[j].ID
+	})
+	return json.Marshal(items)
+}
+
+// buildWorkerSystem assembles the worker's SystemPrompt in strict prefix-cache
+// stability order:
+//  1. Task-shared static prefix: role body + traffic note + static artifact spec +
+//     taskAttachmentSpec + task constraints + FindingGuidance + <available-deferred-tools>
+//  2. Per-intent dynamic tail (after DynamicBoundary): runDir + intent mandate +
+//     canonicalized target assets + launch instruction.
+func buildWorkerSystem(general bool, proxyAddr, caCert, dataDir, runDir, constraints string, intent *db.Node, assets []*db.Asset, def DeferredInfo) ([]string, int) {
+	var staticSys string
+	if general {
+		staticSys = generalWorkerStaticSystem(dataDir)
+	} else {
+		staticSys = workerStaticSystem(proxyAddr, caCert, dataDir)
+	}
+	if constraints != "" {
+		staticSys += constraints
+	}
+	var perIntentTail string
+	if general {
+		perIntentTail = generalWorkerRunDirSpec(runDir) +
+			renderGeneralIntentTask(intent) +
+			"\n\n开始执行上面这条子任务工作流：专注完成它，落盘产物并通过 record_deliverable / record_fact 写回后停止。"
+	} else {
+		perIntentTail = workerRunDirSpec(runDir) + renderIntentTask(intent)
+		if len(assets) > 0 {
+			if b, err := marshalStableWorkerAssets(assets); err == nil {
+				perIntentTail += "\n\n本意图 asset_ids 对应的目标资产：\n" + string(b)
+			}
+		}
+		perIntentTail += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
+	}
+	return deferredSystemWithSuffix(staticSys, perIntentTail, def)
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -414,7 +726,7 @@ func renderIntentTask(intent *db.Node) string {
 // must NOT widen the worker's job — it still does only its assigned intent. Its sole
 // purpose is letting the worker read context (existing facts/assets/hints)
 // so it avoids redundant work and doesn't re-derive what others already found.
-func renderWorkerGraphOverview(data map[string]any) string {
+func renderWorkerGraphOverview(data graphOverviewPayload) string {
 	// coverage 是给规划者判断「哪类测得少 / 要不要扩范围」的信号，与 worker「只做领到的
 	// 那条意图、别追未覆盖的点」的职责边界相悖 → 从 worker 视图里剔除。data 是本次 worker
 	// 专属的新 map，删键不影响 planner。
@@ -495,14 +807,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
-	var overview, sysBody string
+	var overview string
 	if general {
 		overview = renderGeneralWorkerGraphOverview(tsx.graphOverviewData())
-		sysBody = generalWorkerSystem(w.workDir, runDir)
 	} else {
 		overview = renderWorkerGraphOverview(tsx.graphOverviewData())
-		sysBody = workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
 	}
+	var constraints string
 	if w.wantConstraints() {
 		// 操作约束(若有)注入系统提示,worker 执行时严格遵守。读取失败时绝不静默：
 		// 注入显式的告警块并记日志,"读不到约束"与"没有约束"必须可区分。
@@ -515,35 +826,26 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 			block = constraintUnavailableNotice
 		}
-		sysBody += block
+		constraints = block
 	}
-	if general {
-		sysBody += renderGeneralIntentTask(intent)
-		sysBody += "\n\n开始执行上面这条子任务工作流：专注完成它，落盘产物并通过 record_deliverable / record_fact 写回后停止。"
-	} else {
-		// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
-		sysBody += renderIntentTask(intent)
-		if as != nil {
-			if ids := intentAssetIDs(intent); len(ids) > 0 {
-				if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
-					if b, err := json.Marshal(assets); err == nil {
-						sysBody += "\n\n本意图 asset_ids 对应的目标资产：\n" + string(b)
-					}
-					// 意图明确针对的这些资产 → 自动纳入任务测试范围（与 insertAssets 同一套
-					// 保守粒度）。upsertTaskScope 的 ON CONFLICT DO NOTHING + uq_task_scope
-					// 唯一索引保证不会重复添加；重跑/重试同样是幂等 no-op。
-					// 资产覆盖度功能关闭时不再累积测试范围(分母)。
-					if coverageEnabled {
-						for _, a := range assets {
-							_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
-						}
+	var targetAssets []*db.Asset
+	if !general && as != nil {
+		if ids := intentAssetIDs(intent); len(ids) > 0 {
+			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
+				targetAssets = assets
+				// 意图明确针对的这些资产 → 自动纳入任务测试范围（与 insertAssets 同一套
+				// 保守粒度）。upsertTaskScope 的 ON CONFLICT DO NOTHING + uq_task_scope
+				// 唯一索引保证不会重复添加；重跑/重试同样是幂等 no-op。
+				// 资产覆盖度功能关闭时不再累积测试范围(分母)。
+				if coverageEnabled {
+					for _, a := range assets {
+						_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
 					}
 				}
 			}
 		}
-		sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
 	}
-	system, boundary := deferredSystem(sysBody, def)
+	system, boundary := buildWorkerSystem(general, w.proxyAddr, w.proxyCACert, w.workDir, runDir, constraints, intent, targetAssets, def)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
@@ -558,11 +860,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			Granted:      maxDur,
 		})
 	}
-	effProxyAddr, effProxyCACert := w.proxyAddr, w.proxyCACert
-	if general && effProxyCACert != "" {
-		// General workers never route through the security MITM recording proxy.
-		effProxyAddr, effProxyCACert = "", ""
-	}
+	tools, bashEnv := appendAgentNetworkTools(tools, w.proxyConfig(), general, w.webSearch)
 	opts := agentcore.Options{
 		Provider:        w.prov,
 		SystemPrompt:    system,
@@ -571,23 +869,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM
-		// 重签的 HTTPS 证书能【正常校验通过】（而非关掉校验）。proxy 空则直连。
-		EnableWebFetch: true,
-		WebFetchProxy:  effProxyAddr,
-		WebFetchCACert: effProxyCACert,
-		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
-		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:       w.webSearch.Enabled,
-		WebSearchBackend:      w.webSearch.Backend,
-		BraveSearchAPIKey:     w.webSearch.BraveKey,
-		TavilySearchAPIKey:    w.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: w.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  w.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
-		WebSearchProxy:        w.webSearch.Proxy,
-		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
-		BashEnv:    proxyEnv(effProxyAddr, effProxyCACert),
+		// Bash 子命令的 HTTP 默认走代理 + NO_PROXY + 信任 MITM CA（或显式清空环境代理）。
+		BashEnv:    bashEnv,
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"sync"
 
 	"github.com/Autumn-27/norma/llm"
@@ -215,6 +216,9 @@ func (c *Client) Tools(ctx context.Context) ([]tool.CoreTool, error) {
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return nil, err
 	}
+	// F405: Sort remote tools deterministically by name so upstream MCP server
+	// map/list ordering jitter never mutates req.Tools at offset 0.
+	sort.Slice(res.Tools, func(i, j int) bool { return res.Tools[i].Name < res.Tools[j].Name })
 	out := make([]tool.CoreTool, 0, len(res.Tools))
 	for _, rt := range res.Tools {
 		out = append(out, c.wrap(rt))

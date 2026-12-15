@@ -19,12 +19,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/panicsafe"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/mcp"
 	"github.com/Autumn-27/norma/permission"
@@ -124,12 +126,46 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
+// Config configures a remote MCP client connection (Streamable HTTP or legacy SSE).
+type Config struct {
+	Server   string
+	URL      string
+	Headers  map[string]string
+	Insecure bool
+	// Proxy routes MCP HTTP/SSE requests through this proxy URL
+	// (http/https/socks5/socks5h). Empty or "direct" = direct (subject to
+	// DisableEnvProxy).
+	Proxy string
+	// NoProxy carries optional extra NO_PROXY entries honored alongside mandatory
+	// loopback exclusions (127.0.0.1, localhost, ::1) when Proxy is active.
+	NoProxy string
+	// DisableEnvProxy, when true and Proxy is empty (or "direct"), sets
+	// Transport.Proxy = nil so stray host OS HTTP_PROXY/HTTPS_PROXY variables
+	// cannot hijack local (e.g. 127.0.0.1) or direct remote MCP servers.
+	DisableEnvProxy bool
+}
+
 // New connects to a remote MCP endpoint and performs the initialize handshake.
 // headers are sent on every request (Authorization, custom API keys, …).
 // When insecure is true, TLS certificate verification is skipped so servers that
 // present a self-signed certificate can still be reached (issue #108).
 func New(ctx context.Context, server, url string, headers map[string]string, insecure bool) (*Client, error) {
-	cleanHeaders, err := normalizeHeaders(headers)
+	return NewWithConfig(ctx, Config{
+		Server:   server,
+		URL:      url,
+		Headers:  headers,
+		Insecure: insecure,
+	})
+}
+
+// NewWithConfig connects to a remote Streamable HTTP MCP endpoint with optional
+// proxy / NO_PROXY / DisableEnvProxy configuration.
+func NewWithConfig(ctx context.Context, cfg Config) (*Client, error) {
+	cleanHeaders, err := normalizeHeaders(cfg.Headers)
+	if err != nil {
+		return nil, err
+	}
+	tr, err := buildMCPTransport(cfg, 120*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -140,12 +176,12 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 	// and response headers — leaving the body free to stream for as long as the
 	// caller's context allows.
 	hc := &http.Client{
-		Transport:     streamableTransport(insecure),
+		Transport:     tr,
 		CheckRedirect: checkRedirect,
 	}
 	c := &Client{
-		server:   server,
-		url:      url,
+		server:   cfg.Server,
+		url:      cfg.URL,
 		headers:  cleanHeaders,
 		http:     hc,
 		protocol: protocolVersion,
@@ -155,6 +191,37 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 		return nil, err
 	}
 	return c, nil
+}
+
+// buildMCPTransport constructs a safedial-guarded *http.Transport for Streamable
+// HTTP and legacy SSE MCP clients. Proxy is configured BEFORE GuardTransport so
+// GuardRequests wraps the proxy selector without losing target-level checks.
+func buildMCPTransport(cfg Config, responseHeaderTimeout time.Duration) (*http.Transport, error) {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	proxyRaw := strings.TrimSpace(cfg.Proxy)
+	switch {
+	case traffic.IsDirectSentinel(proxyRaw):
+		tr.Proxy = nil
+	case proxyRaw == "":
+		if cfg.DisableEnvProxy {
+			tr.Proxy = nil
+		}
+	default:
+		pfn, err := traffic.ProxyFunc(proxyRaw, cfg.NoProxy)
+		if err != nil {
+			return nil, fmt.Errorf("mcphttp: %w", err)
+		}
+		tr.Proxy = pfn
+	}
+	tr = safedial.GuardTransport(tr, safedial.Posture())
+	if responseHeaderTimeout > 0 {
+		tr.ResponseHeaderTimeout = responseHeaderTimeout
+	}
+	tr.IdleConnTimeout = 90 * time.Second
+	if cfg.Insecure {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	return tr, nil
 }
 
 // streamableTransport builds the transport for the Streamable HTTP client. Both
@@ -169,12 +236,7 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 // transport spawns a subprocess and never dials at all; this guard covers the HTTP
 // transports, which is where a URL is attacker-influenced.
 func streamableTransport(insecure bool) *http.Transport {
-	tr := safedial.GuardTransport(http.DefaultTransport.(*http.Transport).Clone(), safedial.Posture())
-	tr.ResponseHeaderTimeout = 120 * time.Second
-	tr.IdleConnTimeout = 90 * time.Second
-	if insecure {
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-	}
+	tr, _ := buildMCPTransport(Config{Insecure: insecure}, 120*time.Second)
 	return tr
 }
 
@@ -182,7 +244,19 @@ func streamableTransport(insecure bool) *http.Transport {
 // announces a per-session POST /message endpoint, while JSON-RPC responses are
 // delivered asynchronously as SSE message events.
 func NewSSE(ctx context.Context, server, sseURL string, headers map[string]string, insecure bool) (*Client, error) {
-	cleanHeaders, err := normalizeHeaders(headers)
+	return NewSSEWithConfig(ctx, Config{
+		Server:   server,
+		URL:      sseURL,
+		Headers:  headers,
+		Insecure: insecure,
+	})
+}
+
+// NewSSEWithConfig connects to the legacy MCP SSE transport with optional
+// proxy / NO_PROXY / DisableEnvProxy configuration.
+func NewSSEWithConfig(ctx context.Context, cfg Config) (*Client, error) {
+	server, sseURL := cfg.Server, cfg.URL
+	cleanHeaders, err := normalizeHeaders(cfg.Headers)
 	if err != nil {
 		return nil, err
 	}
@@ -194,12 +268,9 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	//   - CloseIdleConnections needs a concrete transport to call. A nil
 	//     c.http.Transport falls back to DefaultTransport, which is shared with
 	//     the whole process and must never be drained from here.
-	// Cloning DefaultTransport keeps proxy support and dial/TLS defaults identical
-	// to the previous nil-transport behavior; only IdleConnTimeout is made explicit.
-	tr := safedial.GuardTransport(http.DefaultTransport.(*http.Transport).Clone(), safedial.Posture())
-	tr.IdleConnTimeout = 90 * time.Second // matches the default; explicit so the pool is guaranteed to reap
-	if insecure {
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	tr, err := buildMCPTransport(cfg, 0)
+	if err != nil {
+		return nil, err
 	}
 	ok := false
 	defer func() {
@@ -634,10 +705,15 @@ func (c *Client) Tools(ctx context.Context) ([]actool.CoreTool, error) {
 			out = append(out, c.wrap(rt))
 		}
 		if res.NextCursor == "" || res.NextCursor == cursor {
-			return out, nil
+			break
 		}
 		cursor = res.NextCursor
 	}
+	// Deterministic tool order across calls/restarts so remote MCP servers that
+	// return unstable tools/list ordering never invalidate offset-0 KV caches.
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Name() < out[j].Name()
+	})
 	return out, nil
 }
 

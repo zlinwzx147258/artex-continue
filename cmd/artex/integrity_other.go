@@ -91,3 +91,5 @@ func checkIntegrity(policy IntegrityPolicy) {
 	log.Printf("[integrity] 本平台（%s）无进程完整性级别概念，integrity=%s 不生效（该配置仅在 Windows 上有意义，且此平台未做任何改动）。",
 		runtime.GOOS, integrityPolicyName(policy))
 }
+
+func isProcessLowIntegrity() bool { return false }

@@ -3,10 +3,12 @@
 package sidequestion
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"iter"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -123,12 +125,25 @@ func WithPublisher(ctx context.Context, publish Publisher) context.Context {
 }
 
 type Capture struct {
-	mu      sync.Mutex
-	parent  Parent
-	runID   int64
-	version int64
-	publish Publisher
-	last    *Snapshot
+	mu        sync.Mutex
+	parent    Parent
+	runID     int64
+	version   int64
+	publish   Publisher
+	last      *Snapshot
+	projected bool
+}
+
+// MarkProjected records that the attached session uses a projected ContextView
+// (such as noa) rather than raw llm.MessagesForAPI history. Finish preserves the
+// already-captured projected prefix instead of overwriting it with un-projected
+// Terminal.Messages.
+func MarkProjected(ctx context.Context) {
+	if c, _ := ctx.Value(captureKey{}).(*Capture); c != nil {
+		c.mu.Lock()
+		c.projected = true
+		c.mu.Unlock()
+	}
 }
 
 // Attach uses QueryDeps rather than a global provider hook so compaction and
@@ -168,8 +183,137 @@ func (c *Capture) save(req llm.CompletionRequest, model Model) {
 	c.publish(s)
 }
 
+var noaRefTagRE = regexp.MustCompile(`<noa-ref\s+id="m\d{5}"[^>]*/>`)
+
+func blocksHaveNoaRefTag(blocks []llm.ContentBlock) bool {
+	for _, b := range blocks {
+		if b.Type == llm.BlockText && noaRefTagRE.MatchString(b.Text) {
+			return true
+		}
+		if len(b.Content) > 0 && blocksHaveNoaRefTag(b.Content) {
+			return true
+		}
+	}
+	return false
+}
+
+func messagesEqual(a, b llm.Message) bool {
+	if a.Role != b.Role || len(a.Content) != len(b.Content) {
+		return false
+	}
+	ba, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return bytes.Equal(ba, bb)
+}
+
+// isProjectedSnapshot reports whether captured already carries a ContextView
+// projection (e.g. noa ref tags or compressed/rewritten earlier turns) that
+// would be corrupted if overwritten by raw llm.MessagesForAPI(Terminal.Messages).
+func isProjectedSnapshot(captured, rawAPI []llm.Message) bool {
+	body := captured
+	if len(body) > 0 && strings.HasPrefix(body[0].Text(), "<system-reminder>") {
+		body = body[1:]
+	}
+	if len(body) == 0 {
+		return false
+	}
+	for _, m := range body {
+		if blocksHaveNoaRefTag(m.Content) {
+			return true
+		}
+	}
+	checkLen := len(body)
+	if body[checkLen-1].Role == llm.RoleAssistant {
+		checkLen--
+	}
+	if checkLen == 0 {
+		return false
+	}
+	if len(rawAPI) < checkLen {
+		return true
+	}
+	for i := 0; i < checkLen; i++ {
+		if !messagesEqual(body[i], rawAPI[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasToolResultIDs(msgs []llm.Message, want map[string]bool) bool {
+	for _, m := range msgs {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolResult && want[b.ToolUseID] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// trailingToolExchangeFor returns only the trailing post-call tool exchange
+// from rawAPI when tools finished executing after the final model response
+// (e.g. max_turns hit after tool execution). Because boundProvider filters
+// captured turns through llm.MessagesForAPI, an unanswered assistant tool_use
+// was stripped from captured; when rawAPI ends with (assistant tool_use, user
+// matching tool_result), we append only that completed trailing pair (or just
+// the user tool_result if captured already retained the assistant tool_use),
+// preserving 100% of the projected prefix byte-for-byte.
+func trailingToolExchangeFor(captured, rawAPI []llm.Message) []llm.Message {
+	if len(captured) == 0 || len(rawAPI) == 0 {
+		return nil
+	}
+	tail := rawAPI[len(rawAPI)-1]
+	if tail.Role != llm.RoleUser {
+		return nil
+	}
+	// Collect tool_result IDs present in rawAPI's trailing user message.
+	tailIDs := map[string]bool{}
+	for _, b := range tail.Content {
+		if b.Type == llm.BlockToolResult && b.ToolUseID != "" {
+			tailIDs[b.ToolUseID] = true
+		}
+	}
+	if len(tailIDs) == 0 {
+		return nil
+	}
+	// Already captured? Do not duplicate.
+	if hasToolResultIDs(captured, tailIDs) {
+		return nil
+	}
+	// Case A: captured already ends with the matching assistant tool_use message.
+	lastCap := captured[len(captured)-1]
+	if lastCap.Role == llm.RoleAssistant {
+		for _, u := range lastCap.ToolUses() {
+			if tailIDs[u.ID] {
+				return []llm.Message{tail}
+			}
+		}
+	}
+	// Case B: boundProvider stripped the unanswered assistant tool_use via
+	// MessagesForAPI; append the completed (assistant tool_use, user tool_result)
+	// pair from rawAPI's tail without modifying any prior projected messages.
+	if len(rawAPI) >= 2 {
+		prev := rawAPI[len(rawAPI)-2]
+		if prev.Role == llm.RoleAssistant {
+			for _, u := range prev.ToolUses() {
+				if tailIDs[u.ID] {
+					return []llm.Message{prev, tail}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // Finish adds tool results that landed after the final model request. Norma's
 // first API message is its host reminder, absent from Terminal.Messages.
+// When a projected snapshot (e.g. noa ContextView) was already captured, Finish
+// preserves that projected prefix instead of overwriting it with raw
+// MessagesForAPI (optionally appending only a post-call trailing tool exchange).
 func Finish(ctx context.Context, messages []llm.Message) {
 	c, _ := ctx.Value(captureKey{}).(*Capture)
 	if c == nil {
@@ -177,6 +321,7 @@ func Finish(ctx context.Context, messages []llm.Message) {
 	}
 	c.mu.Lock()
 	s := c.last
+	projected := c.projected
 	c.mu.Unlock()
 	if s == nil {
 		return
@@ -188,6 +333,14 @@ func Finish(ctx context.Context, messages []llm.Message) {
 	// host-reminder prefix, truncating a snapshot that was already correct —
 	// observability would lose exactly the request that failed. Keep c.last as is.
 	if len(apiMessages) == 0 {
+		return
+	}
+	if projected || isProjectedSnapshot(s.Request.Messages, apiMessages) {
+		if extra := trailingToolExchangeFor(s.Request.Messages, apiMessages); len(extra) > 0 {
+			req := s.Request
+			req.Messages = append(append([]llm.Message{}, req.Messages...), extra...)
+			c.save(req, s.Model)
+		}
 		return
 	}
 	req := s.Request

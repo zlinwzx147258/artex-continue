@@ -243,9 +243,9 @@ func TestProxyLikelyErr(t *testing.T) {
 	}
 }
 
-// TestWebFetchProxyFallback proves a proxied fetch that fails for a proxy-caused
-// reason (here: the proxy port is dead → connection refused) retries once directly
-// (no proxy) and reaches the target. A successful fetch is not annotated.
+// TestWebFetchProxyFallback proves MITM-mode (CACert != "") falls back when the
+// local MITM recorder fails for a proxy-caused reason, while non-MITM egress
+// proxies (CACert == "") NEVER silently bypass the proxy (F406 C7: no real-IP leak).
 func TestWebFetchProxyFallback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "text/html")
@@ -253,13 +253,23 @@ func TestWebFetchProxyFallback(t *testing.T) {
 	}))
 	defer srv.Close()
 	raw, _ := json.Marshal(map[string]any{"url": srv.URL})
-	res, err := NewWebFetch(WebFetchConfig{Proxy: "http://127.0.0.1:1"}).Call(context.Background(), raw, &ToolContext{})
+
+	// MITM mode (CACert set, no FallbackProxy): dead MITM recorder degrades directly.
+	res, err := NewWebFetch(WebFetchConfig{Proxy: "http://127.0.0.1:1", CACert: "mitm-ca.pem"}).Call(context.Background(), raw, &ToolContext{})
 	if err != nil {
-		t.Fatalf("webfetch: %v", err)
+		t.Fatalf("webfetch (MITM fallback): %v", err)
 	}
-	out := res.Flatten()
-	if !strings.Contains(out, "Direct OK") {
-		t.Fatalf("direct fallback should have fetched the page: %q", out)
+	if out := res.Flatten(); !strings.Contains(out, "Direct OK") {
+		t.Fatalf("MITM fallback should have fetched the page: %q", out)
+	}
+
+	// Non-MITM egress proxy (CACert == ""): MUST NOT bypass proxy on failure.
+	resNoBypass, err := NewWebFetch(WebFetchConfig{Proxy: "http://127.0.0.1:1"}).Call(context.Background(), raw, &ToolContext{})
+	if err != nil {
+		t.Fatalf("webfetch (egress no-bypass): %v", err)
+	}
+	if out := resNoBypass.Flatten(); strings.Contains(out, "Direct OK") || !strings.Contains(out, "Error fetching URL") {
+		t.Fatalf("non-MITM egress proxy must not silently fall back to direct: %q", out)
 	}
 }
 

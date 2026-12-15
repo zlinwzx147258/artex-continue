@@ -26,6 +26,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import {
   DELIVERABLE_KIND_META,
@@ -76,6 +77,12 @@ function fmtTokens(n: number): string {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
   if (n >= 1000) return (n / 1000).toFixed(1) + "k";
   return String(n);
+}
+
+function fmtCacheHitRate(cacheRead: number, input: number): string {
+  if (input <= 0) return "—";
+  const pct = Math.min(100, Math.max(0, (cacheRead / input) * 100));
+  return `${pct.toFixed(1)}%`;
 }
 
 const ASSET_TYPE_LABELS: Record<string, string> = {
@@ -904,18 +911,60 @@ export default function DashboardPage() {
 
             {/* Cache hit rate */}
             {(() => {
-              // input 已含缓存 → 命中率 = 缓存命中 / 总输入。
+              // input 已含缓存 → 命中率 = 缓存命中 / 总输入（保留 1 位小数）。
               const denominator = displayedTokens.input;
-              const hitPct = denominator > 0 ? Math.round((displayedTokens.cacheRead / denominator) * 100) : 0;
-              return (
-                <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2 text-[10px]">
+              const hitPct =
+                denominator > 0 ? Math.min(100, Math.max(0, (displayedTokens.cacheRead / denominator) * 100)) : 0;
+              const hitLabel = denominator > 0 ? `${hitPct.toFixed(1)}%` : "—";
+              const workerLanes = tokenVersion === "new" ? (usageStats?.by_worker ?? []) : [];
+              const hitRow = (
+                <div
+                  className={cn(
+                    "flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2 text-[10px]",
+                    workerLanes.length > 0 && "cursor-help",
+                  )}
+                >
                   <span className="text-muted-foreground">缓存命中率</span>
                   <span
-                    className={cn("font-semibold tabular-nums", hitPct > 50 ? "text-emerald-400" : "text-amber-400")}
+                    className={cn(
+                      "font-semibold tabular-nums",
+                      denominator <= 0
+                        ? "text-muted-foreground"
+                        : hitPct >= 80
+                          ? "text-emerald-400"
+                          : hitPct > 50
+                            ? "text-amber-400"
+                            : "text-rose-400",
+                      workerLanes.length > 0 && "underline decoration-dotted underline-offset-2",
+                    )}
                   >
-                    {hitPct}%
+                    {hitLabel}
                   </span>
                 </div>
+              );
+              if (workerLanes.length === 0) return hitRow;
+              return (
+                <Tooltip>
+                  <TooltipTrigger asChild>{hitRow}</TooltipTrigger>
+                  <TooltipContent side="right" className="block max-w-xs p-2.5 text-[11px]">
+                    <div className="mb-1.5 font-medium">
+                      按通道缓存命中率{tokenTab !== "all" ? "（全局汇总）" : ""}
+                    </div>
+                    <div className="space-y-1">
+                      {workerLanes.map((lane) => (
+                        <div key={lane.worker} className="flex items-center justify-between gap-4 tabular-nums">
+                          <span className="truncate font-mono opacity-90">{lane.worker}</span>
+                          <span className="shrink-0 opacity-75">
+                            {fmtTokens(lane.input_tokens)} · {lane.calls}次
+                          </span>
+                          <span className="w-12 shrink-0 text-right font-semibold">
+                            {fmtCacheHitRate(lane.cache_read_tokens, lane.input_tokens)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </TooltipContent>
+                </Tooltip>
               );
             })()}
           </div>

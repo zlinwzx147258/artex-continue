@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
@@ -23,6 +24,10 @@ import (
 // capture is on) to add to EVERY agent's base list — the DB tools table then
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
 func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
+	wireAgentAugmentWithManager(pg, nil, skillDir, hostTools)
+}
+
+func wireAgentAugmentWithManager(pg *db.DB, mgr *Manager, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
 	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		// F368: 前置拦截。备份窗口内这次读的结果一定是失败，而失败的处理（不加载
 		// skills/MCP/host 工具）与"跳过不读"完全相同 —— 所以尝试连接是纯成本：
@@ -111,7 +116,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				if !directVisible && !skillGated {
 					continue // neither directly visible nor referenced by a visible skill
 				}
-				cl, err := connectMCP(ctx, m)
+				cl, err := connectMCPWithManager(ctx, mgr, m)
 				if err != nil {
 					log.Printf("[mcp] %s 连接失败: %v", m.Name, err)
 					continue
@@ -122,6 +127,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
 					continue
 				}
+				sortCoreTools(ts)
 				for _, t := range ts {
 					extra = append(extra, t)
 					allNames = append(allNames, t.Name())
@@ -179,10 +185,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		if hostTools != nil {
 			ht, deferredBinds := hostTools()
 			extra = append(extra, ht...)
-			for name, boundAgents := range deferredBinds {
-				if !contains(boundAgents, a.Key) {
-					continue // only defer names this agent is actually bound to
-				}
+			for _, name := range sortedDeferredBindNames(deferredBinds, a.Key) {
 				allNames = append(allNames, name)       // schema withheld from the prompt
 				globalNames = append(globalNames, name) // advertised in the deferred block
 				globalSet[name] = true
@@ -213,6 +216,31 @@ func idSet(ids []int64) map[int64]bool {
 		m[id] = true
 	}
 	return m
+}
+
+// sortCoreTools sorts a slice of tools deterministically by Name so unstable
+// upstream ordering (e.g. stdio/HTTP MCP servers) never permutes tool lists
+// and busts offset-0 prompt KV caches.
+func sortCoreTools(ts []actool.CoreTool) {
+	sort.SliceStable(ts, func(i, j int) bool {
+		return ts[i].Name() < ts[j].Name()
+	})
+}
+
+// sortedDeferredBindNames returns the sorted tool names from deferredBinds that
+// are bound to agentKey, avoiding Go's randomized map iteration order.
+func sortedDeferredBindNames(deferredBinds map[string][]string, agentKey string) []string {
+	if len(deferredBinds) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(deferredBinds))
+	for name, boundAgents := range deferredBinds {
+		if contains(boundAgents, agentKey) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // seedPrompts writes each built-in agent's code-default prompt body into

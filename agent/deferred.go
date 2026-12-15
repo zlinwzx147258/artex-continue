@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
@@ -16,14 +17,35 @@ import (
 // skill loads. Returns a single plain segment + boundary 0 when there is no global
 // block to add.
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
-	sysText += def.FindingGuidance
+	return deferredSystemWithSuffix(sysText, "", def)
+}
+
+// deferredSystemWithSuffix lays out the system prompt in strict prefix-cache
+// stability order:
+//
+//  1. staticSys + def.FindingGuidance  (shared across tasks/workers/sessions)
+//  2. <available-deferred-tools> block (when global deferred MCP tools exist)
+//  3. dynamicSuffix                    (per-worker runDir/intent/assets or per-session workDir)
+//
+// DynamicBoundary is positioned immediately after the shared static segment(s)
+// so both OpenAI/DeepSeek automatic prefix caches and Anthropic explicit cache
+// breakpoints reuse 100% of the shared static prefix before diverging on the
+// trailing per-worker / per-session suffix.
+func deferredSystemWithSuffix(staticSys, dynamicSuffix string, def DeferredInfo) (system []string, boundary int) {
+	staticSys += def.FindingGuidance
 	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
-	if block == "" {
-		return []string{sysText}, 0
+	suffix := strings.TrimLeft(dynamicSuffix, "\n")
+	if suffix == "" {
+		if block == "" {
+			return []string{staticSys}, 0
+		}
+		system = []string{staticSys, block}
+		return system, len(system)
 	}
-	system = []string{sysText, block}
-	boundary = len(system) // b >= len → whole system prompt cached (SDK guard)
-	return system, boundary
+	if block == "" {
+		return []string{staticSys, suffix}, 1
+	}
+	return []string{staticSys, block, suffix}, 2
 }
 
 // seedUnlockFromHistory replays prior Skill() invocations in the conversation so

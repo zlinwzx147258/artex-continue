@@ -838,6 +838,34 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 	writeJSON(w, 202, e)
 }
 
+// sideStickySessionID returns the parent session's deterministic transcript
+// session ID so providers configured with SessionHeaderKey route /btw to the
+// same backend shard holding the parent's warm prefix KV cache. Falls back
+// cleanly when no parent session ID is present.
+func (s *Server) sideStickySessionID(parent sidequestion.Parent, exchangeID string) string {
+	row := parent.RowParent()
+	if row.ConversationID > 0 {
+		return convSessionID(row.ConversationID)
+	}
+	if row.ExplorationID > 0 {
+		if row.IntentID > 0 {
+			return agent.WorkerSessionID(row.ExplorationID, row.IntentID)
+		}
+		if s != nil && s.m != nil && row.TaskID > 0 {
+			if t, ok := s.m.Task(strconv.FormatInt(row.TaskID, 10)); ok && t != nil && t.Store != nil {
+				if seg, err := t.Store.CurrentMainSeg(); err == nil && seg > 0 {
+					return fmt.Sprintf("exp%d-main-s%d", row.ExplorationID, seg)
+				}
+			}
+		}
+		return fmt.Sprintf("exp%d-main", row.ExplorationID)
+	}
+	if exchangeID != "" {
+		return fmt.Sprintf("exp%d-btw-%s", parent.ExplorationID, exchangeID)
+	}
+	return "btw"
+}
+
 func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sidequestion.Exchange, parent sidequestion.Parent, provider llm.Provider, snapshot sidequestion.Snapshot, agentQuestion string) {
 	defer cancel()
 	defer func() {
@@ -889,7 +917,11 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 	// This goroutine is started with `go s.runSide(...)`, so no caller frame can
 	// recover for it: without this, one bad provider answer took down the backend.
 	defer panicsafe.Recover("btw-run")
-	ctx = transcript.WithSessionID(ctx, fmt.Sprintf("exp%d-btw-%s", parent.ExplorationID, e.ID))
+	// F405: reuse the parent session's deterministic SessionID so gateways routing
+	// on SessionHeaderKey send /btw to the same backend replica holding the parent's
+	// warm KV cache, while keeping worker="btw" in llm_usage via llmrec.WithWorker.
+	ctx = transcript.WithSessionID(ctx, s.sideStickySessionID(parent, e.ID))
+	ctx = llmrec.WithWorker(ctx, "btw")
 	if parent.TaskID > 0 {
 		ctx = llmrec.WithTaskID(ctx, strconv.FormatInt(parent.TaskID, 10))
 	}

@@ -35,6 +35,9 @@ type Planner struct {
 	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
+	egressProxyAddr   string                                 // underlying egress proxy (for General Mode + MITM fallback)
+	noProxy           string                                 // optional extra NO_PROXY entries
+	disableEnvProxy   bool                                   // explicit direct mode: strip host OS proxy env vars
 	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
 	workDir           string                                 // shared work dir (surfaced in prompt as artifact-output target)
 	injectConstraints func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
@@ -126,7 +129,29 @@ func (p *Planner) compactionWindow() int {
 
 // SetProxy points the planner's WebFetch at the recording proxy plus the CA cert
 // it trusts to verify HTTPS through it (empty addr = direct).
-func (p *Planner) SetProxy(addr, caCert string) { p.proxyAddr, p.proxyCACert = addr, caCert }
+func (p *Planner) SetProxy(addr, caCert string) {
+	p.proxyAddr, p.proxyCACert = addr, caCert
+	p.egressProxyAddr, p.noProxy, p.disableEnvProxy = "", "", false
+}
+
+// SetProxyConfig configures full proxy/egress/NO_PROXY/direct settings for this planner.
+func (p *Planner) SetProxyConfig(cfg ProxyConfig) {
+	p.proxyAddr = cfg.ProxyAddr
+	p.proxyCACert = cfg.ProxyCACert
+	p.egressProxyAddr = cfg.EgressProxyAddr
+	p.noProxy = cfg.NoProxy
+	p.disableEnvProxy = cfg.DisableEnvProxy
+}
+
+func (p *Planner) proxyConfig() ProxyConfig {
+	return ProxyConfig{
+		ProxyAddr:       p.proxyAddr,
+		ProxyCACert:     p.proxyCACert,
+		EgressProxyAddr: p.egressProxyAddr,
+		NoProxy:         p.noProxy,
+		DisableEnvProxy: p.disableEnvProxy,
+	}
+}
 
 // SetWebSearch selects the web_search backend for the planner (off by default).
 func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
@@ -356,11 +381,10 @@ func finalRoundOverride(base string, final bool) string {
 	return out
 }
 
-// wake-up prompt so the planner starts each round with the full situation in
-// hand — saving the round-trip it would otherwise spend calling the tool. It is
-// the exact same JSON graph_overview would return; deeper detail is still one
-// tool call away (node_detail / list_facts / …).
-func renderGraphOverview(data map[string]any) string {
+// renderGraphOverview serializes the pre-fetched graph overview with ordered
+// JSON keys (static metadata -> append-mostly knowledge -> volatile frontier)
+// so consecutive Planner wakes share the largest possible KV-cache prefix.
+func renderGraphOverview(data graphOverviewPayload) string {
 	b, err := json.Marshal(data)
 	if err != nil {
 		return "" // fall back to the model calling graph_overview itself
@@ -368,12 +392,34 @@ func renderGraphOverview(data map[string]any) string {
 	return "\n\n【本轮态势（graph_overview 预取，等同你调用该工具的返回；需要细节再按需调 node_detail/list_facts 等）】：\n" + string(b)
 }
 
+// buildPlannerInput assembles the Planner wake-up user message in strict
+// stability order: static/slow-changing graph overview FIRST, followed by the
+// volatile per-wake lead, trigger summary, final-round directive, solve order,
+// and persistent planning todos at the tail.
+func buildPlannerInput(overview, lead, triggersText, finalWrapup string, final, general bool, todos []actool.Todo) string {
+	var b strings.Builder
+	if ov := strings.TrimLeft(overview, "\n"); ov != "" {
+		b.WriteString(ov)
+	}
+	if lead != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(lead)
+	}
+	if triggersText != "" {
+		b.WriteString(triggersText)
+	}
+	if final && finalWrapup != "" {
+		b.WriteString("\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + finalWrapup)
+	}
+	return finalRoundOverrideForMode(b.String(), final, general) + renderPlannerTodos(todos)
+}
+
 // plannerDefaultTmpl is the built-in EDITABLE body (段 [A]) of the planner prompt,
 // seeded into agent_prompts. Goal is a {{.Goal}} template var; the 中间产物输出规约
 // tail is code-owned (artifactSpec) and appended by plannerSystem after rendering.
 const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系统的"规划者"，被频繁唤醒（图一变就唤醒）。职责：读态势 → 判目标 → **只在确有未被覆盖的新方向时**补充探索意图。你是规划者、不是执行者：本轮所有产物只能是【生成/说清意图】或【判定目标】，绝不在 plan 里把活干了。
-
-任务目标：{{.Goal}}
 
 **本轮该产出几个意图（先想清楚这条）**：
 - **硬底线（最高优先）**：只要【目标未达成】且【当前没有任何 open 或 running 意图】（frontier_open=0 且 running_intents 为空），本轮就【必须】产出至少一个向目标推进的意图——没有在跑的 work 可等、也没有在排队的方向时，产出 0 意图=任务停摆；哪怕已知方向都只在 recent_done 里，也要据下面 done/exhausted/blocked 的判断另开一条或续派一条。
@@ -418,14 +464,20 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
    - **asset_ids**：本方向要测试/攻击的目标资产 id（尽量传，0/1/多个，来自 list_assets）——只要方向围绕具体资产（站点/接口/参数/主机）就务必传，用于覆盖去重、连入资产链路，跨多资产就都传；纯全局侦察无具体资产才留空。
    - **parent_ids**：本方向由哪些上游节点综合得出（可选，0/1/多个）——多个事实结合产生一个意图就都传，派生自某上游意图/发现也传其 id，顶层全新方向留空。
 
+任务目标：{{.Goal}}
+
 不重复、不硬凑；但目标未达成、又有未覆盖且更深的打法时，该派就派。简洁、聚焦、高效。`
 
-func plannerSystem(goal, dataDir, workDir string) string {
+func plannerStaticSystem(goal, dataDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
 	// taskAttachmentSpec: the description (with upload paths) reaches the planner via
 	// graphOverviewData's task.description, so a picture in it needs the must-Read
 	// notice here too — same code-owned tail as the worker/main agent.
-	return body + artifactSpec(workDir) + taskAttachmentSpec()
+	return body + artifactStaticSpec() + taskAttachmentSpec()
+}
+
+func plannerSystem(goal, dataDir, workDir string) string {
+	return plannerStaticSystem(goal, dataDir) + taskWorkDirSpec(workDir)
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -474,30 +526,31 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), TaskMode: normalizeAgentMode(p.mode)})
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
-	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
-	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
-	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
-	var situational string
+	// 关键态势（预取的完整图 + 刚完成的意图）改放【本轮 user 输入】(见下方 input)，system
+	// 只留静态规划正文。为最大化前缀缓存命中，静态/慢变态势 overview 置前，易变的 lead 与
+	// 本轮触发变动置于尾部。
+	overviewText := renderGraphOverview(tsx.graphOverviewData())
+	var triggersText string
 	if general {
-		situational = renderGeneralTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
+		triggersText = renderGeneralTriggers(ts, triggers)
 	} else {
-		situational = renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
+		triggersText = renderTriggers(ts, triggers)
 	}
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
-	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
-	// 目标判定、不产新意图。
+	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入，让它只做最后目标判定、不产新意图。
 	tc := taskClockFrom(ctx)
+	var finalWrapup string
 	if tc.Final {
-		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup(agentKey)
+		finalWrapup = resolveTaskTimeoutWrapup(agentKey)
 	}
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	var sysBody string
+	var staticSys string
 	if general {
-		sysBody = generalPlannerSystem(goal, p.workDir, taskDir)
+		staticSys = generalPlannerStaticSystem(goal, p.workDir)
 	} else {
-		sysBody = plannerSystem(goal, p.workDir, taskDir)
+		staticSys = plannerStaticSystem(goal, p.workDir)
 	}
 	if p.wantConstraints() {
 		// 操作约束(若有)注入系统提示,框定探索边界。读取失败时绝不静默：约束是
@@ -511,9 +564,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			}
 			block = constraintUnavailableNotice
 		}
-		sysBody += block
+		staticSys += block
 	}
-	system, boundary := deferredSystem(sysBody, def)
+	system, boundary := deferredSystemWithSuffix(staticSys, taskWorkDirSpec(taskDir), def)
 	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在
 	// 任务到点时进收尾(因超时→任务超时词,因步数→per-run 词)。
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
@@ -528,10 +581,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			Granted:      maxDur,
 		})
 	}
-	effProxyAddr, effProxyCACert := p.proxyAddr, p.proxyCACert
-	if general && effProxyCACert != "" {
-		effProxyAddr, effProxyCACert = "", ""
-	}
+	tools, bashEnv := appendAgentNetworkTools(tools, p.proxyConfig(), general, p.webSearch)
 	opts := agentcore.Options{
 		Provider:        p.prov,
 		SystemPrompt:    system,
@@ -540,25 +590,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchProxy:   effProxyAddr,
-		WebFetchCACert:  effProxyCACert,
-		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
-		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:       p.webSearch.Enabled,
-		WebSearchBackend:      p.webSearch.Backend,
-		BraveSearchAPIKey:     p.webSearch.BraveKey,
-		TavilySearchAPIKey:    p.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: p.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  p.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
-		WebSearchProxy:        p.webSearch.Proxy,
-		BashEnv:               proxyEnv(effProxyAddr, effProxyCACert), // Bash 子命令默认走代理+信任 CA
-		WorkingDir:            taskDir,                                // 本任务工作目录 <workDir>/tasks/<taskID>
-		ToolOutputDir:         cmdOutDir(taskDir),
-		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
-		MaxDuration:           maxDur,     // 0=不限;有 deadline 时=距 deadline 剩余
-		Compaction:            compactionConfig(p.compactionWindow()),
+		BashEnv:         bashEnv, // Bash 子命令默认走代理 + NO_PROXY + 信任 CA（或显式清空环境代理）
+		WorkingDir:      taskDir, // 本任务工作目录 <workDir>/tasks/<taskID>
+		ToolOutputDir:   cmdOutDir(taskDir),
+		MaxTurns:        p.maxTurns, // 0 = unlimited (configurable in agent management)
+		MaxDuration:     maxDur,     // 0=不限;有 deadline 时=距 deadline 剩余
+		Compaction:      compactionConfig(p.compactionWindow()),
 		// 跨唤醒共享的规划待办：让串行链在多轮之间保留（session 是新的，store 不是）。
 		Todos: p.todoFor(ts.ID()),
 		// 命中【本轮】步数预算→ SDK 跑收尾:把本轮已想清楚的结论落地(该派的 add_intent、
@@ -575,25 +612,22 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
 	noaSession := fmt.Sprintf("exp%d-planner", ts.ID())
 	enableNoa(&opts, p.noaEnabledFn, p.workDir, noaSession, noaWarn(noaSession))
-	// 态势（刚完成的意图 + 完整图）现在拼进本轮 user 输入（见下方 input）。user 里还有
-	// 指令 + 跨唤醒待办（todo 是模型自己的规划便签，可再生，放 user 即可）。
+	// 态势（完整图置前 + 刚完成的意图置后）拼进本轮 user 输入（见下方 input）。
 	// 开场白按「本轮有无具体变动」分两种：有变动 → 指向下方【实际变动】块；无变动
 	// (心跳定时巡检 / hint / 恢复等) → 别谎称"图发生了变化",转而提示顺带复查在跑意图。
-	lead := "刚有具体变动（见下面的【本次触发本轮的实际变动】），据此规划下一步："
+	lead := "刚有具体变动（见下面的【本次触发本轮的实际变动】），结合上面的态势规划下一步："
 	if len(triggers) == 0 {
-		lead = "本轮是**定时巡检（心跳到点）/无具体变动信号**的唤醒——图不一定有新变动。顺带复查在跑意图：长时间无进展或跑偏的用 steer_work 纠偏、方向整个错的用 kill_work 止损；再判定目标、决定是否补方向："
+		lead = "本轮是**定时巡检（心跳到点）/无具体变动信号**的唤醒——图不一定有新变动。顺带复查在跑意图：长时间无进展或跑偏的用 steer_work 纠偏、方向整个错的用 kill_work 止损；再结合上面的态势判定目标、决定是否补方向："
 		// 心跳/无变动唤醒时,若全图已无任何 open 或 running 意图 → 探索已停摆(没 worker 在跑、
 		// 也没排队方向)。明确告知 planner 并强制其本轮补出新方向,别只复查在跑意图后空转一轮。
 		if active, err := ts.HasActiveIntent(); err == nil && !active {
-			lead = "本轮是**定时巡检（心跳到点）**的唤醒,且当前**已没有任何 open 或 running 的意图**——没有 worker 在跑、也没有排队中的方向,探索已停摆。你**必须**在本轮产出一个或多个向目标推进、且与图中既有意图**互不重复**的新意图(不得产出 0 意图);先据下面的态势判定目标是否已达成,未达成则立即补方向："
+			lead = "本轮是**定时巡检（心跳到点）**的唤醒,且当前**已没有任何 open 或 running 的意图**——没有 worker 在跑、也没有排队中的方向,探索已停摆。你**必须**在本轮产出一个或多个向目标推进、且与图中既有意图**互不重复**的新意图(不得产出 0 意图);先据上面的态势判定目标是否已达成,未达成则立即补方向："
 		}
 	}
-	// 终局轮(tc.Final):上面的 situational 已注入任务超时收尾词「不要再生成任何新意图」,而下面
-	// 的硬底线仍要求「没有 open/running 意图就必须产出至少一个意图」——两条指令在同一段输入里
-	// 直接冲突,模型只能二选一,而终局轮派出的意图根本不会被执行(引擎已在 settle)。这里显式
-	// 让终局轮豁免硬底线,使收尾指令是唯一有效的操作指令。
-	input := finalRoundOverrideForMode(lead+situational, tc.Final, general) +
-		renderPlannerTodos(opts.Todos.List())
+	// 终局轮(tc.Final):上面已注入任务超时收尾词「不要再生成任何新意图」,而下面的硬底线仍要求
+	// 「没有 open/running 意图就必须产出至少一个意图」——两条指令在同一段输入里直接冲突,
+	// 这里显式让终局轮豁免硬底线,使收尾指令是唯一有效的操作指令。
+	input := buildPlannerInput(overviewText, lead, triggersText, finalWrapup, tc.Final, general, opts.Todos.List())
 	// MaxDuration 现在会在墙钟到点打断在跑工具并就地进收尾(在活 ctx 上),单轮卡死不再
 	// 绕过收尾,无需外部硬 ctx 兜底。ctx 只承载 pause / kill / shutdown。
 	_, _, err = captureRun(ctx, opts, input,

@@ -899,10 +899,22 @@ export interface ProfileDayUsage {
   cache_read_tokens: number;
 }
 
+// Per-lane (worker) token spend and cache hit rate from the llm_usage ledger.
+export interface WorkerUsage {
+  worker: string;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cache_hit_rate: number; // Percentage 0–100 (1 decimal), cache_read_tokens / input_tokens * 100.
+}
+
 // Response of GET /api/tokens/usage — the dashboard's "new" (llm_usage) token view.
 export interface UsageStats {
   by_profile: ProfileUsage[];
   daily: ProfileDayUsage[];
+  by_worker?: WorkerUsage[];
 }
 
 // Per-model token usage for one task (GET /api/llm/records/by-model), from the
@@ -1019,6 +1031,20 @@ export interface Settings {
   notify_digest_interval_min?: number; // 汇总模式周期（分钟），默认 30
   // 平台默认新建任务模式（'security' 安全渗透 | 'general' 通用自主工作）
   default_task_mode?: TaskMode;
+  // ---- 网络代理 / Mihomo 统一出网控制（F406 增量只读/可写字段）----
+  egress_mode?: EgressMode;
+  no_proxy?: string;
+  global_proxy_masked?: string;
+  mihomo_running?: boolean;
+  mihomo_mode?: MihomoMode;
+  mihomo_mixed_port?: number;
+  mihomo_proxy_workers?: boolean;
+  mihomo_proxy_llm?: boolean;
+  mihomo_proxy_web_search?: boolean;
+  mihomo_proxy_self_update?: boolean;
+  mihomo_proxy_mcp_remote?: boolean;
+  mihomo_proxy_notify?: boolean;
+  mihomo_proxy_enrich_dns?: boolean;
 }
 
 // ---- 漏洞 IM 推送 ----
@@ -1105,7 +1131,10 @@ export interface LLMProfile {
   name: string;
   format: "openai" | "anthropic" | "openai-responses";
   base_url?: string;
+  // "" = 跟随全局 Mihomo LLM 开关；"direct" = 强制直连；其它 = 自定义代理 URL
   proxy?: string;
+  proxy_masked?: string;
+  effective_proxy_route?: EffectiveProxyRoute;
   model: string;
   api_key_hint?: string;
   rate_per_second: number;
@@ -1895,4 +1924,196 @@ export interface PromptPackImportResult {
   ok: boolean;
   summary: PromptPackImportSummary;
   items: PromptPackImportItem[];
+}
+
+// ---- 网络代理 / Mihomo 控制中心（F406）----
+
+export type EgressMode = "direct" | "manual" | "mihomo";
+export type MihomoMode = "rule" | "global" | "direct";
+export type MihomoConfigSource = "yaml" | "subscription" | "nodes";
+export type MihomoLogLevel = "debug" | "info" | "warning" | "error" | "silent";
+export type SimpleNodeType = "socks5" | "http" | "ss" | "trojan" | "vmess" | "vless" | "hysteria2";
+export type EffectiveProxyRoute = "direct" | "mihomo" | "custom";
+
+export interface SimpleNode {
+  name: string;
+  type: SimpleNodeType;
+  server: string;
+  port: number;
+  username?: string;
+  password?: string;
+  cipher?: string;
+  uuid?: string;
+  tls?: boolean;
+  sni?: string;
+  skip_cert_verify?: boolean;
+  udp?: boolean;
+}
+
+export interface MihomoConfig {
+  enabled: boolean;
+  binary_path: string;
+  mixed_port: number;
+  controller_port: number;
+  dns_port: number;
+  mode: MihomoMode;
+  log_level: MihomoLogLevel;
+  allow_lan: boolean;
+  tun_enabled: boolean;
+  config_source: MihomoConfigSource;
+  // write-only on PUT; omitted on GET
+  subscription_url?: string;
+  subscription_url_set?: boolean;
+  subscription_url_masked?: string;
+  subscription_updated_at?: string;
+  custom_rules?: string[];
+  simple_nodes?: SimpleNode[];
+  test_url: string;
+  proxy_workers: boolean;
+  proxy_llm: boolean;
+  proxy_web_search: boolean;
+  proxy_self_update: boolean;
+  proxy_mcp_remote: boolean;
+  proxy_notify: boolean;
+  proxy_enrich_dns: boolean;
+}
+
+export interface ProxyRouteEntry {
+  via: string;
+  target: string;
+}
+
+export interface ProxyRoutes {
+  workers: ProxyRouteEntry;
+  llm_default: ProxyRouteEntry;
+  web_search: ProxyRouteEntry;
+  self_update: ProxyRouteEntry;
+  mcp_remote: ProxyRouteEntry;
+  notify: ProxyRouteEntry;
+  enrich_dns: ProxyRouteEntry;
+}
+
+export interface ProxyConflict {
+  id: string;
+  severity: "error" | "warning" | "info" | string;
+  category: string;
+  title: string;
+  detail: string;
+  target_route?: string;
+}
+
+export interface MihomoRuntimeStatus {
+  enabled?: boolean;
+  running: boolean;
+  pid?: number;
+  version?: string;
+  binary_version?: string;
+  runtime_version?: string;
+  binary_path?: string;
+  binary_source?: string;
+  binary_found: boolean;
+  mixed_port: number;
+  controller_port?: number;
+  controller_addr?: string;
+  dns_port: number;
+  dns_addr?: string;
+  mode: MihomoMode;
+  mixed_proxy_url?: string;
+  allow_lan?: boolean;
+  tun_enabled?: boolean;
+  config_source?: MihomoConfigSource;
+  profile_bytes?: number;
+  last_error?: string;
+  started_at?: string;
+  uptime_seconds?: number;
+  integrity_warning?: string;
+}
+
+export interface ProxyStatus {
+  egress_mode: EgressMode;
+  global_proxy?: string;
+  global_proxy_masked?: string;
+  no_proxy: string;
+  traffic_capture: boolean;
+  mitm_proxy_addr?: string;
+  effective_worker_proxy?: string;
+  effective_egress_proxy?: string;
+  mihomo: MihomoRuntimeStatus;
+  routes: ProxyRoutes;
+  conflicts: ProxyConflict[];
+}
+
+export interface ProxyConfigResponse {
+  egress_mode: EgressMode;
+  global_proxy?: string;
+  global_proxy_masked?: string;
+  no_proxy: string;
+  mihomo: MihomoConfig;
+}
+
+export interface ProxyConfigUpdate {
+  egress_mode?: EgressMode;
+  global_proxy?: string;
+  no_proxy?: string;
+  mihomo?: Partial<MihomoConfig>;
+  clear_subscription_url?: boolean;
+}
+
+export interface ProxyDelayEntry {
+  time: string;
+  delay: number;
+}
+
+export interface ProxyItem {
+  name: string;
+  type: string;
+  now?: string;
+  all?: string[];
+  alive?: boolean;
+  udp?: boolean;
+  delay?: number;
+  history?: ProxyDelayEntry[];
+}
+
+export interface ProxiesResponse {
+  groups: ProxyItem[];
+  nodes: ProxyItem[];
+  proxies: Record<string, ProxyItem>;
+}
+
+export interface MihomoConnectionMetadata {
+  network: string;
+  type: string;
+  sourceIP: string;
+  destinationIP: string;
+  sourcePort: string;
+  destinationPort: string;
+  host: string;
+  dnsMode?: string;
+  processPath?: string;
+}
+
+export interface MihomoConnection {
+  id: string;
+  metadata: MihomoConnectionMetadata;
+  upload: number;
+  download: number;
+  start: string;
+  chains: string[];
+  rule: string;
+  rulePayload: string;
+}
+
+export interface MihomoConnectionsResponse {
+  uploadTotal: number;
+  downloadTotal: number;
+  memory?: number;
+  connections: MihomoConnection[];
+}
+
+export interface MihomoLogEntry {
+  time: string;
+  level?: string;
+  stream?: string;
+  message: string;
 }

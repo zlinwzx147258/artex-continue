@@ -140,10 +140,11 @@ func (s *Server) pgListLLMRecords(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"records": records, "total": total})
 }
 
-// pgTokenByModel returns a task's LLM token usage grouped by model, from the
-// always-on llm_usage metering ledger. Accurate even with per-agent model bindings,
-// pool rotation/failover, and interrupted runs (every call is metered on success or
-// error). No recording toggle required.
+// pgTokenByModel returns a task's LLM token usage grouped by model (and
+// additively by agent lane in by_worker), from the always-on llm_usage metering
+// ledger. Accurate even with per-agent model bindings, pool rotation/failover,
+// and interrupted runs (every call is metered on success or error). No recording
+// toggle required.
 func (s *Server) pgTokenByModel(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("task"))
 	if id == "" {
@@ -152,7 +153,7 @@ func (s *Server) pgTokenByModel(w http.ResponseWriter, r *http.Request) {
 	}
 	pg := s.m.PG()
 	if pg == nil {
-		writeJSON(w, 200, map[string]any{"models": []db.ModelTokenStat{}})
+		writeJSON(w, 200, map[string]any{"models": []db.ModelTokenStat{}, "by_worker": []db.WorkerUsage{}})
 		return
 	}
 	models, err := pg.TokenByModel(id)
@@ -160,17 +161,27 @@ func (s *Server) pgTokenByModel(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"models": models})
+	byWorker, err := pg.TokenByWorker(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"models": models, "by_worker": byWorker})
 }
 
 // pgUsageStats returns global llm_usage aggregates for the dashboard's "new" token
 // view: per-profile totals (all-time) + per-(profile, day) buckets for the daily
-// chart. Sourced from the always-on metering ledger, so it is accurate across
-// per-agent bindings, pool rotation, and interrupted runs.
+// chart + per-lane (by_worker) cache hit breakdown. Sourced from the always-on
+// metering ledger, so it is accurate across per-agent bindings, pool rotation,
+// and interrupted runs.
 func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
 	pg := s.m.PG()
 	if pg == nil {
-		writeJSON(w, 200, map[string]any{"by_profile": []db.ProfileUsage{}, "daily": []db.ProfileDayUsage{}})
+		writeJSON(w, 200, map[string]any{
+			"by_profile": []db.ProfileUsage{},
+			"daily":      []db.ProfileDayUsage{},
+			"by_worker":  []db.WorkerUsage{},
+		})
 		return
 	}
 	// perf #230/#59: clamp ?days= so the day-bucket aggregate cannot be widened
@@ -191,7 +202,16 @@ func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"by_profile": byProfile, "daily": daily})
+	byWorker, err := pg.UsageByWorker()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"by_profile": byProfile,
+		"daily":      daily,
+		"by_worker":  byWorker,
+	})
 }
 
 // pgLLMTasks returns distinct recorded tasks with counts, for the page's task

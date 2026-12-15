@@ -1,26 +1,35 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/mihomo"
+	"github.com/Autumn-27/artex/notify"
 	"github.com/Autumn-27/artex/panicsafe"
 	"github.com/Autumn-27/artex/traffic"
+	"github.com/Autumn-27/norma/safedial"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -219,11 +228,14 @@ type DeleteTaskResult struct {
 // graph + config) and the in-memory set of task handles.
 type Manager struct {
 	dir         string
+	keyDir      string
+	mihomoDir   string
 	pg          *pgdb.DB
 	assets      *pgdb.AssetStore
 	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	mihomo      *mihomo.Service        // managed Mihomo sidecar (runtime files under <keyDir>/mihomo)
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -236,21 +248,47 @@ type Manager struct {
 	trafficOn   bool // 流量捕获开关（默认关；settings.traffic_capture）
 	llmRecOn    bool // LLM 录制开关（默认关；settings.llm_record）
 	// 联网搜索开关与来源（默认关；settings.web_search_*）。brave-free 需要 braveKey；tavily 需要 tavilyKey。
-	// webSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关。
+	// webSearchProxy 是独立出口代理(http/https/socks5/socks5h | "direct" | "")，与记录流量的 MITM 代理无关。
 	webSearchOn      bool
 	webSearchBackend string
 	braveKey         string
 	tavilyKey        string
 	webSearchProxy   string
-	// globalProxy is the egress proxy all target traffic routes through
-	// (http/https/socks5, optional user:pass). Empty = direct. When traffic
-	// capture is on it becomes the MITM's upstream; when capture is off it is
-	// injected into agent bash env / WebFetch directly. See ProxyAddr.
+	// globalProxy is the manual egress proxy URL (http/https/socks5/socks5h,
+	// optional user:pass). Used when egressMode == "manual".
 	globalProxy string
+	// Unified egress control (F406): "direct" | "manual" | "mihomo".
+	egressMode    string
+	noProxy       string
+	mihomoCfg     mihomo.Config
+	mihomoCfgInit bool
 	// initialDefaultTaskMode holds the optional startup default from config.json
 	// or ARTEX_DEFAULT_MODE ("general" | "security" | ""). Used only when the DB
 	// setting settings.default_task_mode is unset/empty.
 	initialDefaultTaskMode string
+}
+
+// processLowIntegrity is recorded at startup by cmd/artex on Windows when the
+// running token is below Medium integrity (either configured via integrity=low
+// or inherited from a Low mandatory file label).
+var processLowIntegrity atomic.Bool
+
+// SetProcessLowIntegrity records whether the current process is executing under
+// a Low integrity token on Windows so /api/proxy/status can surface a warning.
+func SetProcessLowIntegrity(low bool) {
+	processLowIntegrity.Store(low)
+}
+
+// processIntegrityWarning returns a non-empty Chinese warning when running on
+// Windows under Low integrity (either live token or config.json/ARTEX_INTEGRITY=low).
+func processIntegrityWarning() string {
+	if runtime.GOOS != "windows" {
+		return ""
+	}
+	if processLowIntegrity.Load() || strings.EqualFold(strings.TrimSpace(config.Integrity()), "low") {
+		return "当前进程运行于 Windows Low 完整性沙箱（integrity=low）：Mihomo 写入运行时目录或开启 TUN 网卡可能受限，建议保持 TUN 关闭或切回 Medium 完整性。"
+	}
+	return ""
 }
 
 // Settings keys the UI toggles at runtime.
@@ -262,12 +300,21 @@ const (
 	settingBraveKey            = "brave_search_api_key"
 	settingTavilyKey           = "tavily_search_api_key"
 	settingWebSearchProxy      = "web_search_proxy"
-	// settingGlobalProxy is the global egress proxy for all target traffic
-	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
-	// only routes the search backend) and the per-profile LLM proxy.
-	settingGlobalProxy = "global_proxy"
-	settingWorkers     = "workers"
-	settingLLMRecord   = "llm_record"
+	// settingGlobalProxy is the manual global egress proxy for all target traffic
+	// (http/https/socks5/socks5h). Empty = direct. Distinct from web_search_proxy
+	// and the per-profile LLM proxy.
+	settingGlobalProxy  = "global_proxy"
+	settingEgressMode   = "egress_mode"
+	settingNoProxy      = "no_proxy"
+	settingMihomoConfig = "mihomo_config"
+	settingWorkers      = "workers"
+	settingLLMRecord    = "llm_record"
+
+	// EgressModeDirect / EgressModeManual / EgressModeMihomo are the valid
+	// settings.egress_mode values.
+	EgressModeDirect = "direct"
+	EgressModeManual = "manual"
+	EgressModeMihomo = "mihomo"
 	// LLM 轮询(故障转移)。默认关闭——开启后走「全局激活配置」的 agent 在当前配置
 	// 不可用(余额不足/key 失效/限流/服务异常)时自动切到下一个配置。
 	// settingLLMPoolBindFallback 仅在轮询开启时有意义:默认关闭,即 agent/任务显式
@@ -349,6 +396,13 @@ func (m *Manager) Enrich() *enrich.Engine { return m.enrich }
 // NewManager connects to PostgreSQL and, if proxyAddr is non-empty, starts the
 // traffic-recording proxy. PostgreSQL is required (it is the single data source).
 func NewManager(dir, proxyAddr string) (*Manager, error) {
+	return NewManagerWithKeyDir(dir, proxyAddr, "")
+}
+
+// NewManagerWithKeyDir is NewManager with an explicit keyDir (strictly outside
+// dataDir) where Mihomo runtime files (<keyDir>/mihomo) are isolated so they
+// are never reachable via /api/workspace.
+func NewManagerWithKeyDir(dir, proxyAddr, keyDir string) (*Manager, error) {
 	// Resolve the data dir to an ABSOLUTE path up front. Every data path derives
 	// from it — notably the MITM CA cert, whose path is injected into worker shells
 	// (SSL_CERT_FILE/CURL_CA_BUNDLE) and read by WebFetch. A relative path (the
@@ -357,6 +411,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// the CA → TLS to the proxy breaks (curl 000 / EOF). Absolute makes it CWD-proof.
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
+	}
+	if keyDir = strings.TrimSpace(keyDir); keyDir != "" {
+		if abs, err := filepath.Abs(keyDir); err == nil {
+			keyDir = abs
+		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -384,7 +443,20 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// 才确定；db.Open 更早）。之后所有「PG 不可用」的写回失败都会转存到
 	// <data>/spool/*.jsonl，由 server.New 启动的后台循环重放，而不是丢弃。
 	pg.SetSpoolDataDir(dir)
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	mihomoDir := resolveMihomoDir(keyDir, dir)
+	m := &Manager{
+		dir:           dir,
+		keyDir:        keyDir,
+		mihomoDir:     mihomoDir,
+		pg:            pg,
+		assets:        pg.Assets(),
+		tasks:         map[string]*Task{},
+		interceptor:   intercept.New(pg),
+		egressMode:    EgressModeDirect,
+		noProxy:       traffic.NormalizeNoProxy(""),
+		mihomoCfg:     mihomo.DefaultConfig(),
+		mihomoCfgInit: true,
+	}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -446,22 +518,147 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
 		m.webSearchProxy = v
 	}
-	// Global egress proxy (default: direct). When capture is on, feed it to the
-	// MITM as its upstream so recorded traffic exits through it; when capture is
-	// off, ProxyAddr hands it to agents directly (bash env / WebFetch).
+	// Manual global egress proxy (used when egress_mode == "manual").
 	if v, ok, _ := pg.GetSetting(settingGlobalProxy); ok {
 		m.globalProxy = strings.TrimSpace(v)
 	}
-	if m.traffic != nil {
-		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
+	// Unified egress settings (F406): egress_mode, no_proxy, mihomo_config.
+	if v, ok, _ := pg.GetSetting(settingEgressMode); ok && strings.TrimSpace(v) != "" {
+		if norm, err := normalizeEgressMode(v); err == nil {
+			m.egressMode = norm
+		} else {
+			log.Printf("[proxy] 未知 egress_mode %q，回落默认模式", v)
+			if m.globalProxy != "" {
+				m.egressMode = EgressModeManual
+			}
+		}
+	} else if m.globalProxy != "" {
+		// Backward-compatible default: existing deployments with global_proxy set
+		// stay in manual mode until the operator switches to Mihomo or direct.
+		m.egressMode = EgressModeManual
+	}
+	if v, ok, _ := pg.GetSetting(settingNoProxy); ok {
+		m.noProxy = traffic.NormalizeNoProxy(v)
+	}
+	if v, ok, _ := pg.GetSetting(settingMihomoConfig); ok && strings.TrimSpace(v) != "" {
+		if cfg, err := mihomo.ParseConfigJSON(v); err != nil {
+			log.Printf("[mihomo] 解析持久化配置失败，使用默认配置: %v", err)
+		} else {
+			m.mihomoCfg = cfg
+		}
+	}
+	// Initialize isolated Mihomo sidecar service (under <keyDir>/mihomo, never inside data/).
+	if svc, err := mihomo.NewService(m.mihomoDir, m.mihomoCfg); err != nil {
+		log.Printf("[mihomo] 初始化服务失败（ARTEX 将继续运行）: %v", err)
+	} else {
+		svc.SetNoProxy(m.noProxy)
+		m.mihomo = svc
+		if m.egressMode == EgressModeMihomo && m.mihomoCfg.Enabled {
+			startCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			if err := m.mihomo.Start(startCtx); err != nil {
+				log.Printf("[mihomo] 启动失败（ARTEX 将继续运行）: %v", err)
+			}
+			cancel()
 		}
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
-	// Reconcile the seeded browser MCP with the persisted capture state, so a
-	// restart with capture already on keeps Playwright routed through the proxy.
-	m.syncBrowserMCPProxy()
+	// Sync safedial, MITM upstream/NO_PROXY, notify, enrich, and browser MCP.
+	m.syncEgressRuntime()
 	return m, nil
+}
+
+// SetKeyDir updates the key directory used to host Mihomo runtime files
+// (<keyDir>/mihomo, always kept outside dataDir). Safe to call before Mihomo
+// starts (or in tests constructing Manager via NewManager).
+func (m *Manager) SetKeyDir(dir string) {
+	if m == nil {
+		return
+	}
+	dir = strings.TrimSpace(dir)
+	if dir != "" {
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+	}
+	newMihomoDir := resolveMihomoDir(dir, m.dir)
+
+	m.mu.Lock()
+	m.keyDir = dir
+	cur := m.mihomo
+	cfg := m.mihomoConfigLocked()
+	noProxy := traffic.NormalizeNoProxy(m.noProxy)
+	needInit := cur == nil || (!cur.Running() && cur.BaseDir() != newMihomoDir)
+	m.mihomoDir = newMihomoDir
+	m.mu.Unlock()
+
+	if needInit {
+		if svc, err := mihomo.NewService(newMihomoDir, cfg); err != nil {
+			log.Printf("[mihomo] SetKeyDir 重新初始化服务失败: %v", err)
+		} else {
+			svc.SetNoProxy(noProxy)
+			m.mu.Lock()
+			m.mihomo = svc
+			m.mu.Unlock()
+		}
+	}
+	m.syncEgressRuntime()
+}
+
+// resolveMihomoDir computes the isolated Mihomo runtime directory.
+// It guarantees the directory NEVER sits inside dataDir (which /api/workspace serves).
+func resolveMihomoDir(keyDir, dataDir string) string {
+	var absData string
+	if d := strings.TrimSpace(dataDir); d != "" {
+		if abs, err := filepath.Abs(d); err == nil {
+			absData = abs
+		} else {
+			absData = filepath.Clean(d)
+		}
+	}
+	if k := strings.TrimSpace(keyDir); k != "" {
+		if abs, err := filepath.Abs(k); err == nil {
+			k = abs
+		} else {
+			k = filepath.Clean(k)
+		}
+		if absData == "" || !pathWithinOrEqual(k, absData) {
+			return filepath.Join(k, "mihomo")
+		}
+	}
+	if absData != "" {
+		parent := filepath.Dir(absData)
+		if parent != "" && parent != absData {
+			if strings.EqualFold(filepath.Base(absData), "data") {
+				return filepath.Join(parent, "mihomo")
+			}
+			return filepath.Join(parent, "mihomo-"+filepath.Base(absData))
+		}
+	}
+	return filepath.Join(os.TempDir(), "artex-mihomo")
+}
+
+func pathWithinOrEqual(candidate, root string) bool {
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func normalizeEgressMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case EgressModeDirect:
+		return EgressModeDirect, nil
+	case EgressModeManual:
+		return EgressModeManual, nil
+	case EgressModeMihomo:
+		return EgressModeMihomo, nil
+	default:
+		return "", fmt.Errorf("无效的出口模式 egress_mode %q（仅支持 direct / manual / mihomo）", raw)
+	}
 }
 
 // TrafficEnabled reports whether traffic capture is on (default off). When off,
@@ -481,11 +678,8 @@ func (m *Manager) SetTrafficEnabled(on bool) error {
 	m.mu.Lock()
 	m.trafficOn = on
 	m.mu.Unlock()
-	// Inject (on) or strip (off) the recording proxy + CA on the browser MCP so
-	// Playwright routes through the MITM. Must run after the flag flip above, since
-	// ProxyAddr/ProxyCACert honor it. putSettings rebuilds agents next (applyLLM),
-	// which re-spawns the MCP with the new args/env.
-	m.syncBrowserMCPProxy()
+	// Reconcile MITM upstream, safedial, enrich, notify, and browser MCP.
+	m.syncEgressRuntime()
 	return nil
 }
 
@@ -638,16 +832,29 @@ func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, proxy stri
 // into each agent. Disabled when off, or when a keyed backend is selected without
 // its key (so a half-configured backend never silently drops the tool at session build).
 func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
-	on, backend, braveKey, tavilyKey, proxy := m.WebSearch()
+	on, backend, braveKey, tavilyKey, rawProxy := m.WebSearch()
 	if on && backend == "brave-free" && strings.TrimSpace(braveKey) == "" {
 		on = false
 	}
 	if on && backend == "tavily" && strings.TrimSpace(tavilyKey) == "" {
 		on = false
 	}
-	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, Proxy: proxy}
-	if backend == deepSeekWebSearchBackend {
-		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds()
+	var activeProxy, activeBaseURL, deepSeekKey, deepSeekModel string
+	if strings.EqualFold(strings.TrimSpace(backend), deepSeekWebSearchBackend) {
+		activeBaseURL, deepSeekKey, deepSeekModel, activeProxy = m.deepSeekSearchCredsFull()
+	}
+	effProxy, _ := m.EffectiveWebSearchProxy(backend, activeProxy, activeBaseURL)
+	o := agent.WebSearchOpts{
+		Enabled:         on,
+		Backend:         backend,
+		BraveKey:        braveKey,
+		TavilyKey:       tavilyKey,
+		Proxy:           effProxy,
+		NoProxy:         m.NoProxy(),
+		DisableEnvProxy: m.DisableEnvProxy() || traffic.IsDirectSentinel(rawProxy),
+	}
+	if strings.EqualFold(strings.TrimSpace(backend), deepSeekWebSearchBackend) {
+		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = activeBaseURL, deepSeekKey, deepSeekModel
 	}
 	return o
 }
@@ -660,11 +867,19 @@ func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 // simply fails at search time (or at the settings page's 测试 button), which is
 // the same feedback every other backend gives for a bad key.
 func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
+	baseURL, apiKey, model, _ = m.deepSeekSearchCredsFull()
+	return baseURL, apiKey, model
+}
+
+func (m *Manager) deepSeekSearchCredsFull() (baseURL, apiKey, model, profileProxy string) {
+	if m == nil || m.pg == nil {
+		return "", "", "", ""
+	}
 	p, err := m.pg.ActiveProfile()
 	if err != nil || p == nil {
-		return "", "", ""
+		return "", "", "", ""
 	}
-	return p.BaseURL, p.APIKey, p.Model
+	return p.BaseURL, p.APIKey, p.Model, strings.TrimSpace(p.Proxy)
 }
 
 // SetWebSearch persists and applies the web-search settings. braveKey, tavilyKey, and
@@ -675,6 +890,11 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 	backend = strings.TrimSpace(backend)
 	if backend == "" {
 		backend = defaultWebSearchBackend
+	}
+	if proxy != nil {
+		if err := traffic.ValidateProxySetting(*proxy); err != nil {
+			return err
+		}
 	}
 	if err := m.pg.SetBool(settingWebSearchOn, on); err != nil {
 		return err
@@ -715,15 +935,21 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 }
 
 // browserMCPName is the seeded Playwright MCP whose proxy args + CA env are kept
-// in sync with the traffic-capture toggle.
+// in sync with the unified egress / traffic-capture state.
 const browserMCPName = "browser"
 
 // syncBrowserMCPProxy reconciles the seeded browser MCP's proxy args + CA env with
-// the current traffic-capture state: capture on → route Playwright through the
-// recording proxy (--proxy-server) and trust its MITM CA (NODE_EXTRA_CA_CERTS);
-// capture off → strip both. Idempotent, and a no-op if the user deleted/renamed the
-// MCP. Must be called WITHOUT m.mu held (ProxyAddr/ProxyCACert take the lock).
+// the current egress and traffic-capture state:
+//   - proxy non-empty → inject --proxy-server=<proxy>, --proxy-bypass-list=<chromiumBypass>,
+//     and NODE_EXTRA_CA_CERTS (only when capture MITM is active);
+//   - proxy empty → strip all proxy args and NODE_EXTRA_CA_CERTS.
+//
+// Idempotent, and a no-op if the user deleted/renamed the MCP. Must be called
+// WITHOUT m.mu held (ProxyAddr/ProxyCACert/NoProxy take the lock).
 func (m *Manager) syncBrowserMCPProxy() {
+	if m == nil || m.pg == nil {
+		return
+	}
 	servers, err := m.pg.ListMCP()
 	if err != nil {
 		log.Printf("[mcp] browser 代理同步: 读取 MCP 列表失败: %v", err)
@@ -740,14 +966,18 @@ func (m *Manager) syncBrowserMCPProxy() {
 		return // user removed/renamed it — leave it alone
 	}
 
-	proxy := m.ProxyAddr()  // "" when capture off
+	proxy := m.ProxyAddr()  // MITM when capture on, else EgressProxy (Mihomo / manual)
 	cert := m.ProxyCACert() // "" when capture off
+	bypass := chromiumProxyBypassList(m.NoProxy())
 
 	args := stripProxyArgs(decodeStrSlice(srv.Args))
 	env := decodeStrMap(srv.Env)
 	delete(env, "NODE_EXTRA_CA_CERTS")
 	if proxy != "" {
-		args = append(args, "--proxy-server", proxy)
+		args = append(args, "--proxy-server="+proxy)
+		if bypass != "" {
+			args = append(args, "--proxy-bypass-list="+bypass)
+		}
 		if cert != "" {
 			env["NODE_EXTRA_CA_CERTS"] = cert
 		}
@@ -759,29 +989,53 @@ func (m *Manager) syncBrowserMCPProxy() {
 		return
 	}
 	if proxy != "" {
-		log.Printf("[mcp] browser MCP 已挂捕获代理 %s (CA %s)", proxy, cert)
+		log.Printf("[mcp] browser MCP 已同步代理 %s (bypass=%s, CA=%s)", traffic.MaskProxyURL(proxy), bypass, cert)
 	} else {
-		log.Printf("[mcp] browser MCP 已移除捕获代理配置")
+		log.Printf("[mcp] browser MCP 已移除代理配置")
 	}
 }
 
-// stripProxyArgs removes any --proxy-server/--proxy-bypass flags (both "--flag val"
-// and "--flag=val" forms) so they can be re-added cleanly from current state,
-// without mutating the input slice.
+// stripProxyArgs removes any --proxy-server/--proxy-bypass/--proxy-bypass-list
+// flags (both "--flag val" and "--flag=val" forms) so they can be re-added
+// cleanly from current state, without mutating the input slice.
 func stripProxyArgs(args []string) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--proxy-server" || a == "--proxy-bypass" {
+		if a == "--proxy-server" || a == "--proxy-bypass" || a == "--proxy-bypass-list" {
 			i++ // skip the following value too
 			continue
 		}
-		if strings.HasPrefix(a, "--proxy-server=") || strings.HasPrefix(a, "--proxy-bypass=") {
+		if strings.HasPrefix(a, "--proxy-server=") ||
+			strings.HasPrefix(a, "--proxy-bypass=") ||
+			strings.HasPrefix(a, "--proxy-bypass-list=") {
 			continue
 		}
 		out = append(out, a)
 	}
 	return out
+}
+
+// chromiumProxyBypassList converts a normalized comma-separated NO_PROXY list
+// into Chromium's semicolon-separated --proxy-bypass-list format.
+func chromiumProxyBypassList(noProxy string) string {
+	norm := traffic.NormalizeNoProxy(noProxy)
+	if norm == "" {
+		return ""
+	}
+	parts := strings.Split(norm, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if strings.HasPrefix(p, ".") {
+			p = "*" + p
+		}
+		out = append(out, p)
+	}
+	return strings.Join(out, ";")
 }
 
 func decodeStrSlice(raw json.RawMessage) []string {
@@ -822,47 +1076,475 @@ func (m *Manager) HostTools() []actool.CoreTool {
 func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
-
-// ProxyAddr returns the egress proxy address agents route target traffic through:
-//   - capture ON  → the recording MITM proxy (which itself exits via the global
-//     proxy when one is set); agents also get its CA (see ProxyCACert).
-//   - capture OFF → the global egress proxy directly (empty CA — real target
-//     certs), or "" when no global proxy is set (direct, no recording).
-//
-// So the global proxy takes effect in both modes: at the MITM's upstream when
-// capturing, in the agent's own bash env / WebFetch when not.
-func (m *Manager) ProxyAddr() string {
-	if m.traffic != nil && m.TrafficEnabled() {
-		return m.traffic.ProxyAddr()
+func (m *Manager) MihomoService() *mihomo.Service {
+	if m == nil {
+		return nil
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.globalProxy
+	return m.mihomo
+}
+
+func (m *Manager) mihomoConfigLocked() mihomo.Config {
+	if !m.mihomoCfgInit && m.mihomoCfg.MixedPort == 0 && m.mihomoCfg.ControllerPort == 0 && m.mihomoCfg.Mode == "" {
+		return mihomo.DefaultConfig()
+	}
+	return mihomo.NormalizeConfig(m.mihomoCfg)
+}
+
+// MihomoConfig returns a normalized copy of the current Mihomo configuration.
+func (m *Manager) MihomoConfig() mihomo.Config {
+	if m == nil {
+		return mihomo.DefaultConfig()
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.mihomoConfigLocked()
+}
+
+// EgressMode returns the active egress mode ("direct" | "manual" | "mihomo").
+func (m *Manager) EgressMode() string {
+	if m == nil {
+		return EgressModeDirect
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	switch m.egressMode {
+	case EgressModeDirect, EgressModeManual, EgressModeMihomo:
+		return m.egressMode
+	default:
+		if strings.TrimSpace(m.globalProxy) != "" {
+			return EgressModeManual
+		}
+		return EgressModeDirect
+	}
+}
+
+// SetEgressMode validates, persists, and applies the unified egress mode.
+func (m *Manager) SetEgressMode(raw string) error {
+	mode, err := normalizeEgressMode(raw)
+	if err != nil {
+		return err
+	}
+	if m.pg != nil {
+		if err := m.pg.SetSetting(settingEgressMode, mode); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	m.egressMode = mode
+	m.mu.Unlock()
+	m.syncEgressRuntime()
+	return nil
+}
+
+// NoProxy returns the normalized NO_PROXY exclusion list (always starting with
+// 127.0.0.1,localhost,::1).
+func (m *Manager) NoProxy() string {
+	if m == nil {
+		return traffic.NormalizeNoProxy("")
+	}
+	m.mu.RLock()
+	raw := m.noProxy
+	m.mu.RUnlock()
+	return traffic.NormalizeNoProxy(raw)
+}
+
+// SetNoProxy normalizes, persists, and propagates NO_PROXY to Mihomo and all
+// runtime subsystems.
+func (m *Manager) SetNoProxy(raw string) error {
+	norm := traffic.NormalizeNoProxy(raw)
+	if m.pg != nil {
+		if err := m.pg.SetSetting(settingNoProxy, norm); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	m.noProxy = norm
+	svc := m.mihomo
+	m.mu.Unlock()
+	if svc != nil {
+		svc.SetNoProxy(norm)
+	}
+	m.syncEgressRuntime()
+	return nil
+}
+
+// SaveMihomoConfig validates, persists, and applies a new Mihomo configuration.
+func (m *Manager) SaveMihomoConfig(cfg mihomo.Config) error {
+	cfg = mihomo.NormalizeConfig(cfg)
+	if err := mihomo.ValidateConfig(cfg); err != nil {
+		return err
+	}
+	if m.pg != nil {
+		b, err := json.Marshal(cfg)
+		if err != nil {
+			return fmt.Errorf("marshal mihomo config: %w", err)
+		}
+		if err := m.pg.SetSetting(settingMihomoConfig, string(b)); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	m.mihomoCfg = cfg
+	m.mihomoCfgInit = true
+	svc := m.mihomo
+	m.mu.Unlock()
+	if svc != nil {
+		if err := svc.UpdateConfig(cfg); err != nil {
+			return err
+		}
+	}
+	m.syncEgressRuntime()
+	return nil
+}
+
+// EgressProxy returns the active upstream egress proxy URL for worker/target
+// traffic (excluding the local MITM recording layer):
+//   - "mihomo" → Mihomo mixed proxy URL when running && ProxyWorkers is true
+//   - "manual" → globalProxy
+//   - "direct" → ""
+func (m *Manager) EgressProxy() string {
+	if m == nil {
+		return ""
+	}
+	mode := m.EgressMode()
+	switch mode {
+	case EgressModeMihomo:
+		m.mu.RLock()
+		svc := m.mihomo
+		cfg := m.mihomoConfigLocked()
+		m.mu.RUnlock()
+		if svc != nil && svc.Running() && cfg.ProxyWorkers {
+			return svc.MixedProxyURL()
+		}
+		return ""
+	case EgressModeManual:
+		return m.GlobalProxy()
+	default:
+		return ""
+	}
+}
+
+// ProxyAddr returns the egress proxy address agents route target traffic through:
+//   - capture ON  → the recording MITM proxy (which exits via EgressProxy());
+//     agents also get its CA (see ProxyCACert).
+//   - capture OFF → EgressProxy() directly (empty CA — real target certs).
+func (m *Manager) ProxyAddr() string {
+	if m == nil {
+		return ""
+	}
+	if m.traffic != nil && m.TrafficEnabled() {
+		return m.traffic.ProxyAddr()
+	}
+	return m.EgressProxy()
 }
 
 // ProxyCACert returns the CA cert path agents must trust to verify HTTPS through
 // the egress proxy. Non-empty ONLY when traffic capture is on (the MITM re-signs
-// certs): the global proxy used directly (capture off) is a plain forwarder that
-// preserves real target certs, so no custom CA is needed there. Its emptiness is
-// also the worker's "recording off" signal (see workerSystem).
+// certs).
 func (m *Manager) ProxyCACert() string {
-	if m.traffic == nil || !m.TrafficEnabled() {
+	if m == nil || m.traffic == nil || !m.TrafficEnabled() {
 		return ""
 	}
 	return m.traffic.CACertPath()
 }
 
-// GlobalProxy returns the configured global egress proxy URL (empty = direct).
+// DisableEnvProxy returns true when explicit direct or active Mihomo routing is
+// in effect, preventing stray host OS HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env vars
+// from hijacking ARTEX requests (C9).
+func (m *Manager) DisableEnvProxy() bool {
+	if m == nil {
+		return false
+	}
+	switch m.EgressMode() {
+	case EgressModeDirect:
+		return true
+	case EgressModeMihomo:
+		if svc := m.MihomoService(); svc != nil && svc.Running() {
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// AgentProxyConfig builds the full agent.ProxyConfig for Worker, ChatAgent,
+// MainAgent, and Planner. When captureAllowed is false (e.g. General Mode),
+// the MITM recording proxy and CA cert are omitted while EgressProxyAddr,
+// NoProxy, and DisableEnvProxy remain preserved (C4, C9).
+func (m *Manager) AgentProxyConfig(captureAllowed bool) agent.ProxyConfig {
+	if m == nil {
+		return agent.ProxyConfig{}
+	}
+	egress := m.EgressProxy()
+	noProxy := m.NoProxy()
+	disableEnv := m.DisableEnvProxy()
+	if captureAllowed && m.traffic != nil && m.TrafficEnabled() {
+		return agent.ProxyConfig{
+			ProxyAddr:       m.traffic.ProxyAddr(),
+			ProxyCACert:     m.traffic.CACertPath(),
+			EgressProxyAddr: egress,
+			NoProxy:         noProxy,
+			DisableEnvProxy: disableEnv,
+		}
+	}
+	return agent.ProxyConfig{
+		ProxyAddr:       egress,
+		ProxyCACert:     "",
+		EgressProxyAddr: egress,
+		NoProxy:         noProxy,
+		DisableEnvProxy: disableEnv,
+	}
+}
+
+// EffectiveLLMProxy resolves the 3-state LLM proxy precedence:
+//  1. profileProxy == "direct" -> ("", "direct")
+//  2. profileProxy != ""       -> (profileProxy, "custom")
+//  3. profileProxy == ""       -> Mihomo mixed URL ("mihomo") when egressMode=="mihomo"
+//     && Mihomo running && ProxyLLM && baseURL does not match NO_PROXY; else ("", "direct").
+func (m *Manager) EffectiveLLMProxy(profileProxy, baseURL string) (proxyURL string, route string) {
+	trimmed := strings.TrimSpace(profileProxy)
+	if traffic.IsDirectSentinel(trimmed) {
+		return "", "direct"
+	}
+	if trimmed != "" {
+		return trimmed, "custom"
+	}
+	if m != nil && m.EgressMode() == EgressModeMihomo {
+		m.mu.RLock()
+		svc := m.mihomo
+		cfg := m.mihomoConfigLocked()
+		noProxy := traffic.NormalizeNoProxy(m.noProxy)
+		m.mu.RUnlock()
+		if svc != nil && svc.Running() && cfg.ProxyLLM {
+			if strings.TrimSpace(baseURL) == "" || !traffic.MatchesNoProxy(baseURL, noProxy) {
+				if u := svc.MixedProxyURL(); u != "" {
+					return u, "mihomo"
+				}
+			}
+		}
+	}
+	return "", "direct"
+}
+
+// EffectiveWebSearchProxy resolves the effective proxy URL and route label for
+// web search requests (including C11: deepseek backend follows LLM proxy policy
+// unless web_search_proxy is explicitly overridden).
+func (m *Manager) EffectiveWebSearchProxy(backend, activeProfileProxy, activeBaseURL string) (proxyURL string, route string) {
+	if m == nil {
+		return "", "direct"
+	}
+	m.mu.RLock()
+	wsProxy := strings.TrimSpace(m.webSearchProxy)
+	m.mu.RUnlock()
+	return m.ResolveWebSearchProxy(wsProxy, backend, activeProfileProxy, activeBaseURL)
+}
+
+// ResolveWebSearchProxy resolves the effective proxy URL and route label using
+// an explicit overrideProxy (e.g. from testWebSearch's unsaved form input or the
+// persisted web_search_proxy setting).
+func (m *Manager) ResolveWebSearchProxy(overrideProxy, backend, activeProfileProxy, activeBaseURL string) (proxyURL string, route string) {
+	wsProxy := strings.TrimSpace(overrideProxy)
+	if traffic.IsDirectSentinel(wsProxy) {
+		return "", "direct"
+	}
+	if wsProxy != "" {
+		return wsProxy, "custom"
+	}
+	if strings.EqualFold(strings.TrimSpace(backend), deepSeekWebSearchBackend) {
+		return m.EffectiveLLMProxy(activeProfileProxy, activeBaseURL)
+	}
+	if m == nil {
+		return "", "direct"
+	}
+	switch m.EgressMode() {
+	case EgressModeMihomo:
+		m.mu.RLock()
+		svc := m.mihomo
+		cfg := m.mihomoConfigLocked()
+		m.mu.RUnlock()
+		if svc != nil && svc.Running() && cfg.ProxyWebSearch {
+			if u := svc.MixedProxyURL(); u != "" {
+				return u, "mihomo"
+			}
+		}
+	case EgressModeManual:
+		if gp := m.GlobalProxy(); gp != "" {
+			return gp, "manual"
+		}
+	}
+	return "", "direct"
+}
+
+// EffectiveSelfUpdateProxy returns the proxy URL and route for GitHub self-updates.
+func (m *Manager) EffectiveSelfUpdateProxy() (string, string) {
+	if m == nil {
+		return "", "direct"
+	}
+	switch m.EgressMode() {
+	case EgressModeMihomo:
+		m.mu.RLock()
+		svc := m.mihomo
+		cfg := m.mihomoConfigLocked()
+		m.mu.RUnlock()
+		if svc != nil && svc.Running() && cfg.ProxySelfUpdate {
+			if u := svc.MixedProxyURL(); u != "" {
+				return u, "mihomo"
+			}
+		}
+	case EgressModeManual:
+		if gp := m.GlobalProxy(); gp != "" {
+			return gp, "manual"
+		}
+	}
+	return "", "direct"
+}
+
+// EffectiveNotifyProxy returns the proxy URL and route for outbound IM/webhook notifications.
+func (m *Manager) EffectiveNotifyProxy() (string, string) {
+	if m == nil {
+		return "", "direct"
+	}
+	if m.EgressMode() == EgressModeMihomo {
+		m.mu.RLock()
+		svc := m.mihomo
+		cfg := m.mihomoConfigLocked()
+		m.mu.RUnlock()
+		if svc != nil && svc.Running() && cfg.ProxyNotify {
+			if u := svc.MixedProxyURL(); u != "" {
+				return u, "mihomo"
+			}
+		}
+	}
+	return "", "direct"
+}
+
+// EffectiveRemoteMCPProxy returns the proxy URL and route for remote HTTP/SSE MCP clients.
+func (m *Manager) EffectiveRemoteMCPProxy() (string, string) {
+	if m == nil {
+		return "", "direct"
+	}
+	if m.EgressMode() == EgressModeMihomo {
+		m.mu.RLock()
+		svc := m.mihomo
+		cfg := m.mihomoConfigLocked()
+		m.mu.RUnlock()
+		if svc != nil && svc.Running() && cfg.ProxyMCPRemote {
+			if u := svc.MixedProxyURL(); u != "" {
+				return u, "mihomo"
+			}
+		}
+	}
+	return "", "direct"
+}
+
+// EffectiveEnrichDNS returns Mihomo's local DNS listener address when Mihomo is
+// active and ProxyEnrichDNS is enabled, else "".
+func (m *Manager) EffectiveEnrichDNS() string {
+	if m == nil || m.EgressMode() != EgressModeMihomo {
+		return ""
+	}
+	m.mu.RLock()
+	svc := m.mihomo
+	cfg := m.mihomoConfigLocked()
+	m.mu.RUnlock()
+	if svc != nil && svc.Running() && cfg.ProxyEnrichDNS {
+		return svc.DNSAddr()
+	}
+	return ""
+}
+
+// syncEgressRuntime synchronizes safedial, MITM upstream/NO_PROXY, notify,
+// enrich, and the built-in browser MCP with the current unified egress state.
+// Must be called WITHOUT m.mu held.
+func (m *Manager) syncEgressRuntime() {
+	if m == nil {
+		return
+	}
+	egress := m.EgressProxy()
+	noProxy := m.NoProxy()
+
+	var managed []string
+	var blocked []string
+	if m.traffic != nil {
+		if hp := proxyHostPort(m.traffic.ProxyAddr()); hp != "" {
+			managed = append(managed, hp)
+		}
+	}
+	if svc := m.MihomoService(); svc != nil {
+		if ctrl := strings.TrimSpace(svc.ControllerAddr()); ctrl != "" {
+			blocked = append(blocked, ctrl)
+		}
+		if mp := proxyHostPort(svc.MixedProxyURL()); mp != "" {
+			managed = append(managed, mp)
+		} else if cfg := m.MihomoConfig(); cfg.MixedPort > 0 {
+			managed = append(managed, fmt.Sprintf("127.0.0.1:%d", cfg.MixedPort))
+		}
+	} else {
+		cfg := m.MihomoConfig()
+		if cfg.ControllerPort > 0 {
+			blocked = append(blocked, fmt.Sprintf("127.0.0.1:%d", cfg.ControllerPort))
+		}
+	}
+	safedial.SetManagedProxyAddrs(managed)
+	safedial.SetBlockedLoopbackAddrs(blocked)
+
+	if m.traffic != nil {
+		if err := m.traffic.SetUpstreamProxy(egress); err != nil {
+			log.Printf("[proxy] 更新记录代理上游失败 (%s): %v", traffic.MaskProxyURL(egress), err)
+		}
+		m.traffic.SetNoProxy(noProxy)
+	}
+
+	notify.SetProxyProvider(func() (string, string) {
+		p, _ := m.EffectiveNotifyProxy()
+		return p, m.NoProxy()
+	})
+
+	if m.enrich != nil {
+		m.enrich.SetNoProxyFunc(m.NoProxy)
+		m.enrich.SetDNSResolverFunc(m.EffectiveEnrichDNS)
+	}
+
+	if m.pg != nil {
+		m.syncBrowserMCPProxy()
+	}
+}
+
+// proxyHostPort extracts host:port from a proxy URL (or bare host:port).
+func proxyHostPort(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return ""
+		}
+		return u.Host
+	}
+	if _, _, err := net.SplitHostPort(raw); err == nil {
+		return raw
+	}
+	return ""
+}
+
+// GlobalProxy returns the configured manual global egress proxy URL (empty = unset).
 func (m *Manager) GlobalProxy() string {
+	if m == nil {
+		return ""
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.globalProxy
 }
 
-// SetGlobalProxy validates, persists and applies the global egress proxy
-// (http/https/socks5, optional user:pass; empty = direct). It updates the MITM's
-// upstream immediately; callers must rebuild agents (applyLLM) afterwards so the
-// capture-off path (bash env / WebFetch) picks up the change too.
+// SetGlobalProxy validates, persists and applies the manual global egress proxy
+// (http/https/socks5/socks5h, optional user:pass; empty = clear). Callers must
+// rebuild agents afterwards so the capture-off path picks up the change too.
 func (m *Manager) SetGlobalProxy(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw != "" {
@@ -870,32 +1552,41 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 			return err
 		}
 	}
-	if err := m.pg.SetSetting(settingGlobalProxy, raw); err != nil {
-		return err
+	if m.pg != nil {
+		if err := m.pg.SetSetting(settingGlobalProxy, raw); err != nil {
+			return err
+		}
 	}
 	m.mu.Lock()
 	m.globalProxy = raw
 	m.mu.Unlock()
-	if m.traffic != nil {
-		if err := m.traffic.SetUpstreamProxy(raw); err != nil {
-			return err
-		}
-	}
-	// Keep the browser MCP's egress in sync with the new global proxy too.
-	m.syncBrowserMCPProxy()
+	m.syncEgressRuntime()
 	return nil
 }
 
 func (m *Manager) Close() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.enrich != nil {
-		m.enrich.Close()
+	mihomoSvc := m.mihomo
+	enrichEng := m.enrich
+	trafficSvc := m.traffic
+	pg := m.pg
+	m.mu.Unlock()
+	// Close Mihomo FIRST so Exit 0 / Exit 75 never leaves an orphaned mihomo.exe.
+	if mihomoSvc != nil {
+		if err := mihomoSvc.Close(); err != nil {
+			log.Printf("[mihomo] close: %v", err)
+		}
 	}
-	if m.traffic != nil {
-		m.traffic.Close()
+	if enrichEng != nil {
+		enrichEng.Close()
 	}
-	return m.pg.Close()
+	if trafficSvc != nil {
+		trafficSvc.Close()
+	}
+	if pg != nil {
+		return pg.Close()
+	}
+	return nil
 }
 
 // isTerminalStatus reports whether a task status is terminal (done/failed/timeout).

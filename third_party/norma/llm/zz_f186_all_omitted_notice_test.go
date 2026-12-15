@@ -46,14 +46,20 @@ func TestF186NoticeWhenNoImageSurvives(t *testing.T) {
 	}
 }
 
-// The kept-something case must keep its existing wording: it is accurate, and
-// changing it would churn a message models already handle well.
+// F405: The kept-something case must NOT embed volatile keptCount/keptBytes
+// (which would mutate historical omitted notices on every later multimodal turn
+// and bust the KV prefix cache), while still distinguishing partial omission
+// from the all-omitted F186 notice.
 func TestF186NoticeWhenSomeImageSurvives(t *testing.T) {
-	notice := omittedImageNotice(6<<20, 3, 16<<20)
-	if !strings.Contains(notice, "already carries 3 image(s)") {
-		t.Fatalf("partial-omission notice changed wording: %q", notice)
+	noticeA := omittedImageNotice(6<<20, 3, 16<<20)
+	noticeB := omittedImageNotice(6<<20, 12, 8<<20)
+	if noticeA != noticeB {
+		t.Fatalf("F405: partial-omission notice must be constant across keptCount/keptBytes:\nA=%q\nB=%q", noticeA, noticeB)
 	}
-	if strings.Contains(strings.ToLower(notice), "no image") {
-		t.Fatalf("partial-omission notice must not claim nothing was sent: %q", notice)
+	if !strings.Contains(noticeA, "image not sent") || !strings.Contains(noticeA, "16 MiB") || !strings.Contains(noticeA, "NOT") {
+		t.Fatalf("partial-omission notice lost required markers: %q", noticeA)
+	}
+	if strings.Contains(strings.ToLower(noticeA), "no image") {
+		t.Fatalf("partial-omission notice must not claim nothing was sent: %q", noticeA)
 	}
 }

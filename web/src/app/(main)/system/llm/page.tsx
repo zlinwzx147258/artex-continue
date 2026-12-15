@@ -2,7 +2,10 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
+  GlobeIcon,
   Loader2Icon,
   PlugZapIcon,
   PlusIcon,
@@ -27,7 +30,15 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
+import { PROXY_CHANGED_EVENT } from "@/lib/proxy-utils";
+import type {
+  EffectiveProxyRoute,
+  LLMPoolMember,
+  LLMPoolStatus,
+  LLMProfile,
+  LLMRetryOverride,
+  Settings,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
@@ -298,23 +309,68 @@ function PoolSheet({
 // 模型配置抽屉（新建 / 编辑共用同一套表单）
 // ─────────────────────────────────────────────────────────────────────────────
 
+type ProfileProxyMode = "inherit" | "direct" | "custom";
+
+function parseProfileProxyMode(raw?: string): { mode: ProfileProxyMode; customUrl: string } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return { mode: "inherit", customUrl: "" };
+  if (trimmed.toLowerCase() === "direct") return { mode: "direct", customUrl: "" };
+  return { mode: "custom", customUrl: trimmed };
+}
+
+function effectiveRouteBadge(route: EffectiveProxyRoute | undefined, profile: LLMProfile, mihomoLLMActive: boolean) {
+  const resolved: EffectiveProxyRoute =
+    route ??
+    (() => {
+      const p = (profile.proxy ?? "").trim();
+      if (p.toLowerCase() === "direct") return "direct";
+      if (p !== "") return "custom";
+      return mihomoLLMActive ? "mihomo" : "direct";
+    })();
+
+  if (resolved === "mihomo") {
+    return {
+      label: "经 Mihomo",
+      className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    };
+  }
+  if (resolved === "custom") {
+    return {
+      label: "自定义代理",
+      className: "border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+    };
+  }
+  return {
+    label: "直连",
+    className: "border-border bg-muted/40 text-muted-foreground",
+  };
+}
+
 function ProfileSheet({
   profile,
   open,
   onOpenChange,
   onSaved,
+  globalProxyInfo,
 }: {
   profile: LLMProfile | null; // null = 新建
   open: boolean;
   onOpenChange: (o: boolean) => void;
   onSaved: (id: string) => void;
+  globalProxyInfo: {
+    egressMode: string;
+    mihomoRunning: boolean;
+    proxyLLM: boolean;
+    mixedPort: number;
+  };
 }) {
   const isNew = !profile;
   const [name, setName] = React.useState("");
   const [format, setFormat] = React.useState<"anthropic" | "openai" | "openai-responses">("anthropic");
   const [model, setModel] = React.useState("");
   const [baseUrl, setBaseUrl] = React.useState("");
-  const [proxy, setProxy] = React.useState("");
+  const [proxyMode, setProxyMode] = React.useState<ProfileProxyMode>("inherit");
+  const [customProxy, setCustomProxy] = React.useState("");
   const [apiKey, setApiKey] = React.useState("");
   const [keyHint, setKeyHint] = React.useState("");
   const [rps, setRps] = React.useState("0");
@@ -343,7 +399,9 @@ function ProfileSheet({
     setFormat(profile?.format === "openai" || profile?.format === "openai-responses" ? profile.format : "anthropic");
     setModel(profile?.model ?? "");
     setBaseUrl(profile?.base_url ?? "");
-    setProxy(profile?.proxy ?? "");
+    const parsedProxy = parseProfileProxyMode(profile?.proxy);
+    setProxyMode(parsedProxy.mode);
+    setCustomProxy(parsedProxy.customUrl);
     setRps(String(profile?.rate_per_second ?? 0));
     setRpm(String(profile?.rate_per_minute ?? 0));
     setCw(String(profile?.context_window_k ?? 0));
@@ -363,13 +421,15 @@ function ProfileSheet({
   }, [open, profile]);
 
   const profileId = profile ? Number(profile.id) : undefined;
+  const serializedProxy =
+    proxyMode === "inherit" ? "" : proxyMode === "direct" ? "direct" : customProxy.trim();
 
   async function loadModels() {
     if (loadingModels) return;
     setLoadingModels(true);
     setModels([]);
     try {
-      const r = await api.fetchLLMModels(format, baseUrl, apiKey, proxy, profileId);
+      const r = await api.fetchLLMModels(format, baseUrl, apiKey, serializedProxy, profileId);
       if (r.ok && r.models && r.models.length > 0) {
         setModels(r.models);
         setModelsOpen(true);
@@ -395,7 +455,7 @@ function ProfileSheet({
         model,
         baseUrl,
         apiKey,
-        proxy,
+        serializedProxy,
         toStore(thinkingType),
         toStore(effort),
         profileId,
@@ -420,6 +480,10 @@ function ProfileSheet({
       toast.error("请填写名称与模型");
       return;
     }
+    if (proxyMode === "custom" && !customProxy.trim()) {
+      toast.error("请填写自定义代理 URL，或改选「跟随全局 / 强制直连」");
+      return;
+    }
     if (saving) return;
     setSaving(true);
     try {
@@ -429,7 +493,7 @@ function ProfileSheet({
         format,
         model: model.trim(),
         base_url: baseUrl.trim(),
-        proxy: proxy.trim(),
+        proxy: serializedProxy,
         api_key: apiKey,
         rate_per_second: Number(rps) || 0,
         rate_per_minute: Number(rpm) || 0,
@@ -564,17 +628,57 @@ function ProfileSheet({
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-proxy">代理（可选）</Label>
-            <Input
-              id="p-proxy"
-              className="font-mono"
-              placeholder="socks5://user:pass@127.0.0.1:1080 · http://127.0.0.1:8080"
-              value={proxy}
-              onChange={(e) => setProxy(e.target.value)}
-            />
-            <p className="text-muted-foreground text-xs">
-              仅 LLM 出站请求走此代理，支持 http/https/socks5，可带账号密码（如
-              socks5://user:pass@host:port，密码含特殊字符需 URL 编码）；留空表示不使用代理（直连）。
+            <Label htmlFor="p-proxy-mode">代理策略</Label>
+            <Select value={proxyMode} onValueChange={(v) => setProxyMode(v as ProfileProxyMode)}>
+              <SelectTrigger id="p-proxy-mode">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="inherit">跟随全局（推荐）</SelectItem>
+                <SelectItem value="direct">强制直连</SelectItem>
+                <SelectItem value="custom">自定义代理</SelectItem>
+              </SelectContent>
+            </Select>
+
+            {proxyMode === "custom" && (
+              <Input
+                id="p-proxy"
+                className="font-mono text-xs"
+                placeholder="http://127.0.0.1:7890 · https://... · socks5://... · socks5h://user:pass@host:1080"
+                value={customProxy}
+                onChange={(e) => setCustomProxy(e.target.value)}
+              />
+            )}
+
+            <p className="text-muted-foreground text-xs leading-relaxed">
+              {proxyMode === "inherit" ? (
+                globalProxyInfo.egressMode === "mihomo" && globalProxyInfo.proxyLLM ? (
+                  <>
+                    当前全局「代理 LLM 供应商」为{" "}
+                    <b className="text-emerald-600 dark:text-emerald-400">
+                      已开启{globalProxyInfo.mihomoRunning ? `（Mihomo :${globalProxyInfo.mixedPort}）` : "（内核未运行）"}
+                    </b>
+                    ，本配置将经 Mihomo 出网；本地回环端点（如 <code>127.0.0.1</code> / <code>localhost</code>
+                    ）自动豁免直连。可在{" "}
+                    <Link href="/system/proxy" className="text-primary underline underline-offset-2">
+                      网络代理
+                    </Link>{" "}
+                    中统一开关。
+                  </>
+                ) : (
+                  <>
+                    当前全局「代理 LLM 供应商」为 <b>关闭</b>，本配置默认直连；后续在{" "}
+                    <Link href="/system/proxy" className="text-primary underline underline-offset-2">
+                      网络代理
+                    </Link>{" "}
+                    开启后将自动经 Mihomo 出网。
+                  </>
+                )
+              ) : proxyMode === "direct" ? (
+                "忽略全局 Mihomo LLM 开关，始终直连（适合国内 DeepSeek / 本地 Ollama）。"
+              ) : (
+                "仅本配置 LLM 出站请求走该代理，支持 http://、https://、socks5://、socks5h://（含账号密码时列表页自动脱敏显示）。"
+              )}
             </p>
           </div>
 
@@ -788,6 +892,7 @@ function ProfileSheet({
 export default function LLMPage() {
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [pool, setPool] = React.useState<LLMPoolStatus | null>(null);
+  const [settings, setSettings] = React.useState<Settings | null>(null);
   const [poolOpen, setPoolOpen] = React.useState(false);
   // 抽屉的开关和内容分开存：关闭时 editing 保持不变，否则关闭动画期间标题会从
   // 「编辑 X」闪成「新建」。editing = null 表示新建。
@@ -808,7 +913,9 @@ export default function LLMPage() {
 
   const load = React.useCallback(async () => {
     try {
-      setProfiles(await api.llmProfiles());
+      const [profs, st] = await Promise.all([api.llmProfiles(), api.settings().catch(() => null)]);
+      setProfiles(profs);
+      if (st) setSettings(st);
     } catch {
       /* ignore */
     }
@@ -817,6 +924,11 @@ export default function LLMPage() {
 
   React.useEffect(() => {
     void load();
+    const onProxyChanged = () => {
+      void load();
+    };
+    window.addEventListener(PROXY_CHANGED_EVENT, onProxyChanged);
+    return () => window.removeEventListener(PROXY_CHANGED_EVENT, onProxyChanged);
   }, [load]);
 
   // 卡片上的健康徽章按 profile id 取轮询状态。
@@ -851,6 +963,17 @@ export default function LLMPage() {
   }
 
   const poolOn = pool?.enabled ?? false;
+  const globalProxyInfo = React.useMemo(
+    () => ({
+      egressMode: settings?.egress_mode ?? "direct",
+      mihomoRunning: Boolean(settings?.mihomo_running),
+      proxyLLM: Boolean(settings?.mihomo_proxy_llm),
+      mixedPort: settings?.mihomo_mixed_port ?? 17890,
+    }),
+    [settings],
+  );
+  const mihomoLLMActive =
+    globalProxyInfo.egressMode === "mihomo" && globalProxyInfo.mihomoRunning && globalProxyInfo.proxyLLM;
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
@@ -886,6 +1009,9 @@ export default function LLMPage() {
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
             {profiles.map((p) => {
               const h = healthOf(p, health.get(p.id));
+              const routeBadge = effectiveRouteBadge(p.effective_proxy_route, p, mihomoLLMActive);
+              const parsedProxy = parseProfileProxyMode(p.proxy);
+              const maskedProxyText = p.proxy_masked ?? "";
               return (
                 // biome-ignore lint/a11y/useSemanticElements: 卡片内含自己的操作按钮，用原生 <button> 会造成按钮嵌套（非法 HTML）
                 <Card
@@ -930,12 +1056,21 @@ export default function LLMPage() {
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap gap-x-3 gap-y-0.5 pl-6 text-muted-foreground text-xs">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pl-6 text-muted-foreground text-xs">
+                      <Badge variant="outline" className={cn("h-5 gap-1 px-1.5 text-[11px]", routeBadge.className)}>
+                        <GlobeIcon className="size-3" />
+                        {routeBadge.label}
+                      </Badge>
                       {p.api_key_hint && <span>{p.api_key_hint}</span>}
                       <span>
                         {p.rate_per_second}/s · {p.rate_per_minute}/min
                       </span>
-                      {p.proxy && <span className="truncate">代理 {p.proxy}</span>}
+                      {parsedProxy.mode === "custom" && maskedProxyText && (
+                        <span className="truncate font-mono" title={maskedProxyText}>
+                          {maskedProxyText}
+                        </span>
+                      )}
+                      {parsedProxy.mode === "direct" && <span>策略：强制直连</span>}
                       {p.reasoning_effort && (
                         <span>思考 {p.reasoning_effort === "off" ? "关" : p.reasoning_effort}</span>
                       )}
@@ -987,7 +1122,13 @@ export default function LLMPage() {
         </TabsContent>
       </Tabs>
 
-      <ProfileSheet profile={editing} open={editOpen} onOpenChange={setEditOpen} onSaved={() => void load()} />
+      <ProfileSheet
+        profile={editing}
+        open={editOpen}
+        onOpenChange={setEditOpen}
+        onSaved={() => void load()}
+        globalProxyInfo={globalProxyInfo}
+      />
       <PoolSheet open={poolOpen} onOpenChange={setPoolOpen} pool={pool} onReload={loadPool} />
     </div>
   );

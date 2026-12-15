@@ -589,19 +589,21 @@ func agentDTOs(in []*db.Agent) []AgentDTO {
 // ---- LLMProfile (frontend "LLMProfile") — string id ----
 
 type LLMProfileDTO struct {
-	ID              string  `json:"id"`
-	Name            string  `json:"name"`
-	Format          string  `json:"format"`
-	BaseURL         string  `json:"base_url,omitempty"`
-	Proxy           string  `json:"proxy,omitempty"`
-	Model           string  `json:"model"`
-	APIKeyHint      string  `json:"api_key_hint,omitempty"`
-	RatePerSecond   float64 `json:"rate_per_second"`
-	RatePerMinute   float64 `json:"rate_per_minute"`
-	ContextWindowK  int     `json:"context_window_k"`
-	ThinkingType    string  `json:"thinking_type"`
-	ReasoningEffort string  `json:"reasoning_effort"`
-	IsDefault       bool    `json:"is_default"`
+	ID                  string  `json:"id"`
+	Name                string  `json:"name"`
+	Format              string  `json:"format"`
+	BaseURL             string  `json:"base_url,omitempty"`
+	Proxy               string  `json:"proxy,omitempty"`
+	ProxyMasked         string  `json:"proxy_masked,omitempty"`
+	EffectiveProxyRoute string  `json:"effective_proxy_route,omitempty"`
+	Model               string  `json:"model"`
+	APIKeyHint          string  `json:"api_key_hint,omitempty"`
+	RatePerSecond       float64 `json:"rate_per_second"`
+	RatePerMinute       float64 `json:"rate_per_minute"`
+	ContextWindowK      int     `json:"context_window_k"`
+	ThinkingType        string  `json:"thinking_type"`
+	ReasoningEffort     string  `json:"reasoning_effort"`
+	IsDefault           bool    `json:"is_default"`
 	// 轮询(故障转移)参数：priority 越大越先被选中(激活配置恒为链首)；
 	// pool_exclude=true 则不作为故障转移目标，但仍可被 agent/任务显式绑定。
 	Priority    int  `json:"priority"`
@@ -623,34 +625,45 @@ type LLMProfileDTO struct {
 }
 
 func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
+	return llmProfileDTOWithManager(p, nil)
+}
+
+func llmProfileDTOWithManager(p *db.LLMProfile, m *Manager) LLMProfileDTO {
+	_, route := m.EffectiveLLMProxy(p.Proxy, p.BaseURL)
 	return LLMProfileDTO{
-		ID:               i64s(p.ID),
-		Name:             p.Name,
-		Format:           p.Format,
-		BaseURL:          p.BaseURL,
-		Proxy:            p.Proxy,
-		Model:            p.Model,
-		APIKeyHint:       p.APIKeyHint,
-		RatePerSecond:    p.RatePerSecond,
-		RatePerMinute:    p.RatePerMinute,
-		ContextWindowK:   p.ContextWindowK,
-		ThinkingType:     p.ThinkingType,
-		ReasoningEffort:  p.ReasoningEffort,
-		IsDefault:        p.IsDefault,
-		Priority:         p.Priority,
-		PoolExclude:      p.PoolExclude,
-		Streaming:        p.Streaming,
-		MaxTokens:        p.MaxTokens,
-		MaxTokensField:   p.MaxTokensField,
-		SessionHeaderKey: p.SessionHeaderKey,
-		Retry:            p.Retry,
+		ID:                  i64s(p.ID),
+		Name:                p.Name,
+		Format:              p.Format,
+		BaseURL:             p.BaseURL,
+		Proxy:               p.Proxy,
+		ProxyMasked:         traffic.MaskProxyURL(p.Proxy),
+		EffectiveProxyRoute: route,
+		Model:               p.Model,
+		APIKeyHint:          p.APIKeyHint,
+		RatePerSecond:       p.RatePerSecond,
+		RatePerMinute:       p.RatePerMinute,
+		ContextWindowK:      p.ContextWindowK,
+		ThinkingType:        p.ThinkingType,
+		ReasoningEffort:     p.ReasoningEffort,
+		IsDefault:           p.IsDefault,
+		Priority:            p.Priority,
+		PoolExclude:         p.PoolExclude,
+		Streaming:           p.Streaming,
+		MaxTokens:           p.MaxTokens,
+		MaxTokensField:      p.MaxTokensField,
+		SessionHeaderKey:    p.SessionHeaderKey,
+		Retry:               p.Retry,
 	}
 }
 
 func llmProfileDTOs(in []*db.LLMProfile) []LLMProfileDTO {
+	return llmProfileDTOsWithManager(in, nil)
+}
+
+func llmProfileDTOsWithManager(in []*db.LLMProfile, m *Manager) []LLMProfileDTO {
 	out := make([]LLMProfileDTO, 0, len(in))
 	for _, p := range in {
-		out = append(out, llmProfileDTO(p))
+		out = append(out, llmProfileDTOWithManager(p, m))
 	}
 	return out
 }

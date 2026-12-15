@@ -1655,7 +1655,9 @@ const assetSelectCols = `SELECT id, type, company_id, array_to_json(task_ids)::t
        COALESCE(method,''), array_to_json(params)::text, extra, last_seen::text
 FROM assets`
 
-// GetByIDs returns assets with the given ids (order preserved by id array order).
+// GetByIDs returns assets with the given ids ordered deterministically by id ASC,
+// so concurrent last_seen updates (e.g. insert_assets/enrich) never reorder the
+// returned slice and bust resumed LLM prompt prefix caches.
 func (s *AssetStore) GetByIDs(ids []int64) ([]*Asset, error) {
 	if len(ids) == 0 {
 		return nil, nil
@@ -1666,7 +1668,7 @@ func (s *AssetStore) GetByIDs(ids []int64) ([]*Asset, error) {
 		placeholders[i] = fmt.Sprintf("$%d", i+1)
 		args[i] = id
 	}
-	sql := assetSelectCols + " WHERE id IN (" + strings.Join(placeholders, ",") + ") ORDER BY last_seen DESC"
+	sql := assetSelectCols + " WHERE id IN (" + strings.Join(placeholders, ",") + ") ORDER BY id ASC"
 	rows, err := s.db.Query(sql, args...)
 	if err != nil {
 		return nil, err
@@ -1688,7 +1690,7 @@ func (s *AssetStore) GetByIDsContext(ctx context.Context, ids []int64) ([]*Asset
 		placeholders[i] = fmt.Sprintf("$%d", i+1)
 		args[i] = id
 	}
-	sql := assetSelectCols + " WHERE id IN (" + strings.Join(placeholders, ",") + ") ORDER BY last_seen DESC"
+	sql := assetSelectCols + " WHERE id IN (" + strings.Join(placeholders, ",") + ") ORDER BY id ASC"
 	rows, err := s.db.QueryContext(ctx, sql, args...)
 	if err != nil {
 		return nil, err

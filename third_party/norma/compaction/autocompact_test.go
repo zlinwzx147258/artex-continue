@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 )
@@ -196,19 +197,33 @@ func TestPreAutoViaLastInputTokensNoMicro(t *testing.T) {
 	}
 }
 
-// MicroCompact-only band: above micro, below auto, not predictive → clears results
-// but inserts no boundary.
+// MicroCompact-only band: above micro, below emergency/auto, not predictive.
+// F405: hot turns stay cache-identical (no sliding MicroCompact); once the
+// prompt cache has been idle >= CacheIdleTTL, MicroCompact clears stale results
+// without inserting an AutoCompact boundary.
 func TestPreMicroOnlyBand(t *testing.T) {
 	rs := &recSummarizer{}
-	// eff=96000, micro=57600, auto=83000, growth=19000 → predictive at tok>77000.
+	// eff=96000, micro=57600, emergency=81600, auto=83000.
 	c := New(Config{ContextWindow: 100000, MaxOutputTokens: 4000, KeepRecent: 2}, rs.fn)
 	msgs := manyReadPairs(microKeepRecent + 1) // small real size, one clearable
+
+	// Hot turn at 60000 (between micro=57600 and emergency=81600): must NOT clear.
+	hotOut := c.Pre(context.Background(), msgs, 60000)
+	if rs.calls != 0 || boundaryCount(hotOut) != 0 {
+		t.Fatalf("micro-only band should not autoCompact (calls=%d boundaries=%d)", rs.calls, boundaryCount(hotOut))
+	}
+	if countCleared(hotOut) != 0 {
+		t.Fatalf("F405: hot turn in micro-only band must preserve prefix cache, cleared=%d", countCleared(hotOut))
+	}
+
+	// Idle-expired turn (>= CacheIdleTTL): cache is already cold, so MicroCompact clears cleanly.
+	c.RecordAPICall(time.Now().Add(-10 * time.Minute))
 	out := c.Pre(context.Background(), msgs, 60000)
 	if rs.calls != 0 || boundaryCount(out) != 0 {
 		t.Fatalf("micro-only band should not autoCompact (calls=%d boundaries=%d)", rs.calls, boundaryCount(out))
 	}
 	if countCleared(out) != 1 {
-		t.Fatalf("micro should clear the oldest result, cleared=%d", countCleared(out))
+		t.Fatalf("idle-expired micro should clear the oldest result, cleared=%d", countCleared(out))
 	}
 }
 

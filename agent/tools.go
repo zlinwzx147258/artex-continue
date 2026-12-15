@@ -1,10 +1,12 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -400,12 +402,157 @@ func (t *ToolSet) graphOverview() actool.CoreTool {
 		})
 }
 
+// graphOverviewOrdered defines the prefix-cache-friendly JSON key order for
+// graph_overview so static task metadata and read-only inherited context always
+// precede append-mostly knowledge, which precedes volatile frontier/counters:
+//
+//  1. Static task metadata:       mode, task, related_tasks
+//  2. Append-mostly knowledge:    goals, hints, cold_digests, cold_digests_more,
+//     facts, recent_facts, deliverables / findings
+//  3. Volatile frontier/counters: done_intents_total, recent_done_intents,
+//     frontier_open, open_intents, running_intents,
+//     coverage
+//
+// Pointer-to-RawMessage fields preserve exact map-key presence semantics (e.g.,
+// emitting 0 or [] when present, omitting when absent/deleted).
+type graphOverviewOrdered struct {
+	// 1. Static task metadata & read-only inherited context
+	Mode         *json.RawMessage `json:"mode,omitempty"`
+	Task         *json.RawMessage `json:"task,omitempty"`
+	RelatedTasks *json.RawMessage `json:"related_tasks,omitempty"`
+
+	// 2. Append-mostly / slow-changing knowledge
+	Goals             *json.RawMessage `json:"goals,omitempty"`
+	Hints             *json.RawMessage `json:"hints,omitempty"`
+	ColdDigests       *json.RawMessage `json:"cold_digests,omitempty"`
+	ColdDigestsMore   *json.RawMessage `json:"cold_digests_more,omitempty"`
+	Facts             *json.RawMessage `json:"facts,omitempty"`
+	RecentFacts       *json.RawMessage `json:"recent_facts,omitempty"`
+	DeliverablesTotal *json.RawMessage `json:"deliverables_total,omitempty"`
+	DeliverableList   *json.RawMessage `json:"deliverable_list,omitempty"`
+	FindingsTotal     *json.RawMessage `json:"findings_total,omitempty"`
+	FindingList       *json.RawMessage `json:"finding_list,omitempty"`
+
+	// 3. Volatile frontier, active intents & coverage counters
+	DoneIntentsTotal  *json.RawMessage `json:"done_intents_total,omitempty"`
+	RecentDoneIntents *json.RawMessage `json:"recent_done_intents,omitempty"`
+	FrontierOpen      *json.RawMessage `json:"frontier_open,omitempty"`
+	OpenIntents       *json.RawMessage `json:"open_intents,omitempty"`
+	RunningIntents    *json.RawMessage `json:"running_intents,omitempty"`
+	Coverage          *json.RawMessage `json:"coverage,omitempty"`
+}
+
+// graphOverviewPayload preserves map-style field access for internal callers
+// and tests while serializing via graphOverviewOrdered so JSON keys always emit
+// in strict prefix-cache stability order rather than Go's alphabetical map order.
+type graphOverviewPayload map[string]any
+
+func (p graphOverviewPayload) MarshalJSON() ([]byte, error) {
+	if p == nil {
+		return []byte("null"), nil
+	}
+	var ordered graphOverviewOrdered
+	var extras []string
+	rawOf := func(v any) (*json.RawMessage, error) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		raw := json.RawMessage(b)
+		return &raw, nil
+	}
+	for k, v := range p {
+		switch k {
+		case "mode", "task", "related_tasks",
+			"goals", "hints", "cold_digests", "cold_digests_more",
+			"facts", "recent_facts",
+			"deliverables_total", "deliverable_list",
+			"findings_total", "finding_list",
+			"done_intents_total", "recent_done_intents",
+			"frontier_open", "open_intents", "running_intents", "coverage":
+			raw, err := rawOf(v)
+			if err != nil {
+				return nil, err
+			}
+			switch k {
+			case "mode":
+				ordered.Mode = raw
+			case "task":
+				ordered.Task = raw
+			case "related_tasks":
+				ordered.RelatedTasks = raw
+			case "goals":
+				ordered.Goals = raw
+			case "hints":
+				ordered.Hints = raw
+			case "cold_digests":
+				ordered.ColdDigests = raw
+			case "cold_digests_more":
+				ordered.ColdDigestsMore = raw
+			case "facts":
+				ordered.Facts = raw
+			case "recent_facts":
+				ordered.RecentFacts = raw
+			case "deliverables_total":
+				ordered.DeliverablesTotal = raw
+			case "deliverable_list":
+				ordered.DeliverableList = raw
+			case "findings_total":
+				ordered.FindingsTotal = raw
+			case "finding_list":
+				ordered.FindingList = raw
+			case "done_intents_total":
+				ordered.DoneIntentsTotal = raw
+			case "recent_done_intents":
+				ordered.RecentDoneIntents = raw
+			case "frontier_open":
+				ordered.FrontierOpen = raw
+			case "open_intents":
+				ordered.OpenIntents = raw
+			case "running_intents":
+				ordered.RunningIntents = raw
+			case "coverage":
+				ordered.Coverage = raw
+			}
+		default:
+			extras = append(extras, k)
+		}
+	}
+	base, err := json.Marshal(ordered)
+	if err != nil || len(extras) == 0 {
+		return base, err
+	}
+	sort.Strings(extras)
+	var buf bytes.Buffer
+	buf.Write(base[:len(base)-1])
+	needComma := len(base) > 2
+	for _, k := range extras {
+		kb, err := json.Marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		vb, err := json.Marshal(p[k])
+		if err != nil {
+			return nil, err
+		}
+		if needComma {
+			buf.WriteByte(',')
+		}
+		needComma = true
+		buf.Write(kb)
+		buf.WriteByte(':')
+		buf.Write(vb)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
 // graphOverviewData computes the distilled situational snapshot shared by the
 // graph_overview tool and the planner's wake-up prompt (which pre-injects it so
 // the model needn't spend a turn calling the tool — every plan round starts with
 // an empty context and always needs this first).
-func (t *ToolSet) graphOverviewData() map[string]any {
-	out := map[string]any{}
+func (t *ToolSet) graphOverviewData() graphOverviewPayload {
+	out := graphOverviewPayload{}
 	general := isGeneralMode(t.mode)
 	if general {
 		out["mode"] = db.TaskModeGeneral

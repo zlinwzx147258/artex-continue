@@ -227,10 +227,27 @@ func toOpenAIMessages(system string, msgs []Message) []oaMessage {
 			out = append(out, toolImgMsgs...)
 			if s := text.String(); s != "" {
 				if len(parts) == 0 {
-					// No image → stay on the string form. Several compatible
-					// gateways reject the array shape outright, so it is used
-					// only when there is actually an image to carry.
-					out = append(out, oaMessage{Role: "user", Content: s})
+					// F405: Fold pure-text mid-loop harness-injected user messages
+					// (TodoReminder, SkillInvocation, task notifications, Settlement
+					// prompts) onto the immediately preceding role:"tool" message
+					// instead of emitting a standalone role:"user" message.
+					// DeepSeek thinking models (drop_thinking=True) strip <think>
+					// blocks from every assistant turn before the latest role:"user",
+					// invalidating the KV prefix cache back to Turn 1. Real human
+					// turns and messages carrying images are never folded.
+					if len(toolMsgs) == 0 && len(toolImgMsgs) == 0 && IsHarnessInjected(m) && len(out) > 0 && out[len(out)-1].Role == "tool" {
+						prev, _ := out[len(out)-1].Content.(string)
+						if prev != "" {
+							out[len(out)-1].Content = prev + "\n\n" + s
+						} else {
+							out[len(out)-1].Content = s
+						}
+					} else {
+						// No image → stay on the string form. Several compatible
+						// gateways reject the array shape outright, so it is used
+						// only when there is actually an image to carry.
+						out = append(out, oaMessage{Role: "user", Content: s})
+					}
 				} else {
 					parts = append([]oaContentPart{{Type: "text", Text: s}}, parts...)
 				}
@@ -590,9 +607,10 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage *struct {
-			PromptTokens        int `json:"prompt_tokens"`
-			CompletionTokens    int `json:"completion_tokens"`
-			PromptTokensDetails struct {
+			PromptTokens         int `json:"prompt_tokens"`
+			CompletionTokens     int `json:"completion_tokens"`
+			PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+			PromptTokensDetails  struct {
 				CachedTokens int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
 		} `json:"usage"`
@@ -609,10 +627,16 @@ func parseOpenAIResponse(raw []byte) (Message, string, Usage, error) {
 	}
 	var usage Usage
 	if r.Usage != nil {
+		// F405: Fall back to DeepSeek's top-level prompt_cache_hit_tokens when
+		// prompt_tokens_details.cached_tokens is zero (e.g. DeepSeek-native relays).
+		cached := r.Usage.PromptTokensDetails.CachedTokens
+		if cached == 0 && r.Usage.PromptCacheHitTokens > 0 {
+			cached = r.Usage.PromptCacheHitTokens
+		}
 		usage = Usage{
 			InputTokens:     r.Usage.PromptTokens,
 			OutputTokens:    r.Usage.CompletionTokens,
-			CacheReadTokens: r.Usage.PromptTokensDetails.CachedTokens,
+			CacheReadTokens: cached,
 		}
 	}
 	if len(r.Choices) == 0 {
@@ -680,9 +704,10 @@ func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, sto
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage *struct {
-			PromptTokens        int `json:"prompt_tokens"`
-			CompletionTokens    int `json:"completion_tokens"`
-			PromptTokensDetails struct {
+			PromptTokens         int `json:"prompt_tokens"`
+			CompletionTokens     int `json:"completion_tokens"`
+			PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+			PromptTokensDetails  struct {
 				CachedTokens int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
 		} `json:"usage"`
@@ -691,7 +716,13 @@ func parseOpenAIFrame(data string, started map[int]bool) (evs []StreamEvent, sto
 		return nil, "", Usage{}, false
 	}
 	if f.Usage != nil {
-		usage = Usage{InputTokens: f.Usage.PromptTokens, OutputTokens: f.Usage.CompletionTokens, CacheReadTokens: f.Usage.PromptTokensDetails.CachedTokens}
+		// F405: Fall back to DeepSeek's top-level prompt_cache_hit_tokens when
+		// prompt_tokens_details.cached_tokens is zero.
+		cached := f.Usage.PromptTokensDetails.CachedTokens
+		if cached == 0 && f.Usage.PromptCacheHitTokens > 0 {
+			cached = f.Usage.PromptCacheHitTokens
+		}
+		usage = Usage{InputTokens: f.Usage.PromptTokens, OutputTokens: f.Usage.CompletionTokens, CacheReadTokens: cached}
 		hasUsage = true
 	}
 	if len(f.Choices) == 0 {

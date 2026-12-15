@@ -222,17 +222,23 @@ function ToolEditor({
           <div className="grid gap-1.5">
             <Label className="text-muted-foreground text-xs">绑定 Agent（决定该工具给哪些 Agent）</Label>
             <div className="flex flex-wrap gap-3">
-              {agents.map((ag) => (
-                <label key={ag.key} className="flex items-center gap-2 text-sm">
-                  <Checkbox
-                    checked={bound.includes(ag.key)}
-                    disabled={trafficGated}
-                    onCheckedChange={() => toggleAgent(ag.key)}
-                  />
-                  {ag.name}
-                  <span className="text-muted-foreground font-mono text-xs">{ag.key}</span>
-                </label>
-              ))}
+              {agents.map((ag) => {
+                const cbId = `tool-${tool.key}-ag-${ag.key}`;
+                return (
+                  <div key={ag.key} className="flex items-center gap-2 text-sm">
+                    <Checkbox
+                      id={cbId}
+                      checked={bound.includes(ag.key)}
+                      disabled={trafficGated}
+                      onCheckedChange={() => toggleAgent(ag.key)}
+                    />
+                    <Label htmlFor={cbId} className="cursor-pointer font-normal text-sm">
+                      {ag.name}
+                      <span className="text-muted-foreground font-mono text-xs">{ag.key}</span>
+                    </Label>
+                  </div>
+                );
+              })}
               {agents.length === 0 && <span className="text-muted-foreground text-xs">（无 Agent）</span>}
             </div>
           </div>
@@ -388,8 +394,14 @@ export default function ToolsPage() {
   }, []);
   React.useEffect(() => {
     reload();
-    api.agents().then(setAgents).catch(() => {});
-    api.settings().then((s) => setCaptureOn(!!s.traffic_capture)).catch(() => {});
+    void api
+      .agents()
+      .then(setAgents)
+      .catch(() => undefined);
+    void api
+      .settings()
+      .then((s) => setCaptureOn(!!s.traffic_capture))
+      .catch(() => undefined);
   }, [reload]);
 
   const [query, setQuery] = React.useState("");
@@ -534,6 +546,8 @@ export default function ToolsPage() {
 
 // ---- 自定义工具编辑器 ----
 
+type HttpProxyMode = "system" | "direct" | "custom";
+
 type ExecState = {
   command: string;
   code: string;
@@ -542,8 +556,8 @@ type ExecState = {
   headers: string;
   body: string;
   timeout_ms: string;
+  proxyMode: HttpProxyMode;
   proxy: string;
-  use_recording_proxy: boolean;
 };
 
 function CustomToolDialog({
@@ -563,7 +577,7 @@ function CustomToolDialog({
   const [description, setDescription] = React.useState("");
   const [kind, setKind] = React.useState<"shell" | "command" | "script" | "http">("shell");
   const [ex, setEx] = React.useState<ExecState>({
-    command: "", code: "", method: "GET", url: "", headers: "", body: "", timeout_ms: "", proxy: "", use_recording_proxy: false,
+    command: "", code: "", method: "GET", url: "", headers: "", body: "", timeout_ms: "", proxyMode: "direct", proxy: "",
   });
   const [schemaText, setSchemaText] = React.useState("");
   const [bound, setBound] = React.useState<string[]>([]);
@@ -580,7 +594,7 @@ function CustomToolDialog({
     setParamsText(""); setTestResult(null);
     if (edit === "new") {
       setKey(""); setDescription(""); setKind("shell");
-      setEx({ command: "", code: "", method: "GET", url: "", headers: "", body: "", timeout_ms: "", proxy: "", use_recording_proxy: false });
+      setEx({ command: "", code: "", method: "GET", url: "", headers: "", body: "", timeout_ms: "", proxyMode: "system", proxy: "" });
       setSchemaText(""); setBound([]); setDeferred(false); setEnabled(true);
       return;
     }
@@ -589,6 +603,12 @@ function CustomToolDialog({
     setKey(t.key);
     setDescription(t.description);
     setKind((t.kind as "shell" | "command" | "script" | "http") ?? "shell");
+    const rawProxy = String(e.proxy ?? "").trim();
+    const proxyMode: HttpProxyMode = e.use_recording_proxy
+      ? "system"
+      : rawProxy !== "" && rawProxy.toLowerCase() !== "direct"
+        ? "custom"
+        : "direct";
     setEx({
       command: String(e.command ?? ""),
       code: String(e.code ?? ""),
@@ -597,8 +617,8 @@ function CustomToolDialog({
       headers: e.headers ? JSON.stringify(e.headers, null, 2) : "",
       body: String(e.body ?? ""),
       timeout_ms: e.timeout_ms ? String(e.timeout_ms) : "",
-      proxy: String(e.proxy ?? ""),
-      use_recording_proxy: !!e.use_recording_proxy,
+      proxyMode,
+      proxy: proxyMode === "custom" ? rawProxy : "",
     });
     setSchemaText(t.schema && Object.keys(t.schema).length ? JSON.stringify(t.schema, null, 2) : "");
     setBound(t.agents ?? []);
@@ -617,7 +637,15 @@ function CustomToolDialog({
     if (ex.headers.trim()) {
       try { headers = JSON.parse(ex.headers); } catch { /* validated on save */ }
     }
-    return { method: ex.method, url: ex.url, headers, body: ex.body, timeout_ms: t, proxy: ex.proxy, use_recording_proxy: ex.use_recording_proxy };
+    return {
+      method: ex.method,
+      url: ex.url,
+      headers,
+      body: ex.body,
+      timeout_ms: t,
+      proxy: ex.proxyMode === "custom" ? ex.proxy.trim() : ex.proxyMode === "direct" ? "direct" : "",
+      use_recording_proxy: ex.proxyMode === "system",
+    };
   }
 
   async function save() {
@@ -636,6 +664,10 @@ function CustomToolDialog({
       const props = (schema as { properties?: Record<string, unknown> }).properties;
       if (!props || Object.keys(props).length === 0) {
         toast.error("http 工具必须提供参数 JSON Schema（含 properties，不能留空）");
+        return;
+      }
+      if (ex.proxyMode === "custom" && !ex.proxy.trim()) {
+        toast.error("请填写自定义代理 URL，或改选「跟随系统出口 / 强制直连」");
         return;
       }
     }
@@ -758,15 +790,34 @@ function CustomToolDialog({
                 <Label className="text-xs">Body（可含 {"{param}"}）</Label>
                 <Textarea className="font-mono text-xs" rows={2} value={ex.body} onChange={(e) => setEx({ ...ex, body: e.target.value })} />
               </div>
-              <div className="flex items-center gap-4">
+              <div className="grid gap-2">
                 <div className="grid gap-1.5">
-                  <Label className="text-xs">代理 URL（空=直连）</Label>
-                  <Input className="font-mono text-xs w-56" value={ex.proxy} onChange={(e) => setEx({ ...ex, proxy: e.target.value })} />
+                  <Label className="text-xs">代理策略</Label>
+                  <Select
+                    value={ex.proxyMode}
+                    onValueChange={(v) => setEx({ ...ex, proxyMode: v as HttpProxyMode })}
+                  >
+                    <SelectTrigger className="w-full sm:w-72">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="system">跟随系统出口（含记录代理 / Mihomo）</SelectItem>
+                      <SelectItem value="direct">强制直连</SelectItem>
+                      <SelectItem value="custom">自定义代理 URL</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </div>
-                <label className="mt-4 flex items-center gap-2 text-sm">
-                  <Checkbox checked={ex.use_recording_proxy} onCheckedChange={(v) => setEx({ ...ex, use_recording_proxy: !!v })} />
-                  走记录代理
-                </label>
+                {ex.proxyMode === "custom" && (
+                  <div className="grid gap-1.5">
+                    <Label className="text-xs">自定义代理 URL</Label>
+                    <Input
+                      className="font-mono text-xs"
+                      placeholder="http://127.0.0.1:7890 或 socks5h://user:pass@host:1080"
+                      value={ex.proxy}
+                      onChange={(e) => setEx({ ...ex, proxy: e.target.value })}
+                    />
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -794,23 +845,35 @@ function CustomToolDialog({
           <div className="grid gap-1.5">
             <Label className="text-muted-foreground text-xs">绑定 Agent</Label>
             <div className="flex flex-wrap gap-3">
-              {agents.map((a) => (
-                <label key={a.key} className="flex items-center gap-2 text-sm">
-                  <Checkbox checked={bound.includes(a.key)} onCheckedChange={() => toggleAgent(a.key)} />
-                  {a.name}<span className="text-muted-foreground font-mono text-xs">{a.key}</span>
-                </label>
-              ))}
+              {agents.map((a) => {
+                const cbId = `custom-tool-ag-${a.key}`;
+                return (
+                  <div key={a.key} className="flex items-center gap-2 text-sm">
+                    <Checkbox id={cbId} checked={bound.includes(a.key)} onCheckedChange={() => toggleAgent(a.key)} />
+                    <Label htmlFor={cbId} className="cursor-pointer font-normal text-sm">
+                      {a.name}
+                      <span className="text-muted-foreground font-mono text-xs">{a.key}</span>
+                    </Label>
+                  </div>
+                );
+              })}
             </div>
           </div>
 
           <div className="flex items-center gap-6">
-            <label className="flex items-center gap-2 text-sm">
-              <Switch checked={enabled} onCheckedChange={setEnabled} /> 启用
-            </label>
+            <div className="flex items-center gap-2 text-sm">
+              <Switch id="custom-tool-enabled" checked={enabled} onCheckedChange={setEnabled} />
+              <Label htmlFor="custom-tool-enabled" className="cursor-pointer font-normal text-sm">
+                启用
+              </Label>
+            </div>
             {kind !== "shell" && (
-              <label className="flex items-center gap-2 text-sm">
-                <Switch checked={deferred} onCheckedChange={setDeferred} /> deferred（大量不常用工具才开）
-              </label>
+              <div className="flex items-center gap-2 text-sm">
+                <Switch id="custom-tool-deferred" checked={deferred} onCheckedChange={setDeferred} />
+                <Label htmlFor="custom-tool-deferred" className="cursor-pointer font-normal text-sm">
+                  deferred（大量不常用工具才开）
+                </Label>
+              </div>
             )}
           </div>
 

@@ -15,13 +15,13 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
@@ -36,10 +36,15 @@ type Config struct {
 	BaseURL string
 	APIKey  string
 	Model   string
-	// Proxy routes all LLM requests through the given proxy URL (http/https/socks5,
-	// optionally with user:pass@ credentials). Empty means direct — it does NOT
-	// fall back to the standard *_PROXY environment variables.
+	// Proxy routes all LLM requests through the given proxy URL
+	// (http/https/socks5/socks5h, optionally with user:pass@ credentials). Empty
+	// or "direct" means strict direct — it does NOT fall back to the standard
+	// *_PROXY environment variables.
 	Proxy string
+	// NoProxy carries optional extra NO_PROXY entries honored when Proxy is
+	// active. Loopback hosts (127.0.0.1, localhost, ::1) are always bypassed
+	// automatically so local LLM gateways never route through an egress proxy.
+	NoProxy string
 	// RatePerSecond / RatePerMinute cap the shared request rate across ALL agents
 	// using the provider (0 = that window unlimited).
 	RatePerSecond float64
@@ -256,7 +261,7 @@ func (c Config) Provider() string {
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
+	client, err := quotaAwareHTTPClientWithNoProxy(c.Proxy, c.SessionHeaderKey, c.NoProxy)
 	if err != nil {
 		return nil, err
 	}
@@ -547,27 +552,21 @@ func requestBodySnapshot(req *http.Request) string {
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
+	return quotaAwareHTTPClientWithNoProxy(proxy, sessionHeaderKey, "")
+}
+
+func quotaAwareHTTPClientWithNoProxy(proxy, sessionHeaderKey, noProxy string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
-	if proxy == "" {
-		transport.Proxy = nil // 留空=直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量
+	if proxy == "" || traffic.IsDirectSentinel(proxy) {
+		transport.Proxy = nil // 留空或 "direct"=严格直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量
 	} else {
-		proxyURL, err := url.Parse(proxy)
+		pfn, err := traffic.ProxyFunc(proxy, noProxy)
 		if err != nil {
-			// The proxy string may carry user:pass@ credentials and this error
-			// reaches the HTTP response (config-save / connection-test handlers
-			// echo err.Error()), so neither the raw value nor the wrapped
-			// url.Error — which quotes the original URL — may be returned.
-			return nil, errors.New("llm: invalid proxy URL (期望 http://user:pass@host:port 形式，请检查代理地址)")
+			// traffic.ValidateProxyURL already masks any user:pass@ credentials.
+			return nil, fmt.Errorf("llm: %w", err)
 		}
-		switch proxyURL.Scheme {
-		case "http", "https", "socks5":
-		case "":
-			return nil, fmt.Errorf("llm: proxy %s missing scheme (use http://, https:// or socks5://)", proxyURL.Redacted())
-		default:
-			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
-		}
-		transport.Proxy = http.ProxyURL(proxyURL)
+		transport.Proxy = pfn
 	}
 	// Bound only the pre-header phase (see llmResponseHeaderTimeout): successful
 	// streams must be free to run as long as the answer takes.

@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -21,8 +23,22 @@ import (
 
 // WebFetchConfig tunes the network behavior of a WebFetch tool.
 type WebFetchConfig struct {
-	// Proxy, when set, routes requests through this http(s) proxy URL. Empty = direct.
+	// Proxy, when set, routes requests through this proxy URL
+	// (http/https/socks5/socks5h). Empty or "direct" = direct (subject to
+	// DisableEnvProxy).
 	Proxy string
+	// FallbackProxy is used ONLY when CACert != "" (MITM recording mode) and the
+	// MITM proxy hits a proxy/TLS/protocol error, degrading to the underlying
+	// egress proxy (e.g. Mihomo or manual global_proxy) instead of leaking the
+	// host's real IP. Ignored when CACert == "".
+	FallbackProxy string
+	// NoProxy specifies comma/semicolon/whitespace-separated exclusions honored
+	// via golang.org/x/net/http/httpproxy whenever Proxy is active.
+	NoProxy string
+	// DisableEnvProxy, when true and Proxy is empty (or "direct"), explicitly
+	// clears Transport.Proxy = nil so stray host OS HTTP_PROXY/HTTPS_PROXY
+	// environment variables cannot hijack explicit direct mode.
+	DisableEnvProxy bool
 	// CACert, when set, is a path to a PEM CA certificate added to the system
 	// trust pool. This lets WebFetch *verify* HTTPS fetched through a MITM/recording
 	// proxy that re-signs certificates with its own CA — the proper alternative to
@@ -68,6 +84,201 @@ func NewWebFetch(cfg WebFetchConfig) CoreTool {
 
 const maxFetchBytes = 2 << 20 // 2 MiB
 
+func isDirectProxySentinel(raw string) bool {
+	return strings.EqualFold(strings.TrimSpace(raw), "direct")
+}
+
+func maskToolProxyURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.ContainsRune(trimmed, '@') {
+		return trimmed
+	}
+	schemeEnd := strings.Index(trimmed, "://")
+	authStart := 0
+	if schemeEnd >= 0 {
+		authStart = schemeEnd + 3
+	}
+	authEnd := len(trimmed)
+	for i := authStart; i < len(trimmed); i++ {
+		switch trimmed[i] {
+		case '/', '?', '#':
+			authEnd = i
+			goto done
+		}
+	}
+done:
+	auth := trimmed[authStart:authEnd]
+	lastAt := strings.LastIndexByte(auth, '@')
+	if lastAt < 0 {
+		return trimmed
+	}
+	return trimmed[:authStart] + "***@" + auth[lastAt+1:] + trimmed[authEnd:]
+}
+
+func validateToolProxyURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	masked := maskToolProxyURL(trimmed)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy URL %q", masked)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	case "":
+		return nil, fmt.Errorf("proxy %q missing scheme (use http://, https://, socks5:// or socks5h://)", masked)
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q (use http, https, socks5 or socks5h)", u.Scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return nil, fmt.Errorf("proxy %q missing host", masked)
+	}
+	return u, nil
+}
+
+func splitToolNoProxyEntries(raw string) []string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		switch r {
+		case ',', ';', '\r', '\n', ' ', '\t':
+			return true
+		}
+		return false
+	})
+	if len(fields) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(fields))
+	seen := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		k := strings.ToLower(f)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	return out
+}
+
+// matchesToolNoProxy evaluates NO_PROXY rules (exact hosts, host:port, domain
+// suffixes `.example.com` / `example.com`, wildcard `*.example.com` / `*`,
+// IP literals, and CIDRs) using pure stdlib so third_party/norma requires no
+// extra go.mod/go.sum dependencies.
+func matchesToolNoProxy(u *url.URL, fallbackHost string, entries []string) bool {
+	if len(entries) == 0 {
+		return false
+	}
+	rawHost := ""
+	scheme := ""
+	if u != nil {
+		rawHost = u.Host
+		scheme = strings.ToLower(u.Scheme)
+	}
+	if rawHost == "" {
+		rawHost = fallbackHost
+	}
+	if rawHost == "" {
+		return false
+	}
+	host, port, err := net.SplitHostPort(rawHost)
+	if err != nil {
+		host = rawHost
+		switch scheme {
+		case "https", "wss":
+			port = "443"
+		case "http", "ws":
+			port = "80"
+		}
+	}
+	host = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host), "]"), "[")
+	hostLower := strings.TrimSuffix(strings.ToLower(host), ".")
+	if hostLower == "" {
+		return false
+	}
+	reqAddr, isIP := netip.ParseAddr(host)
+	if isIP == nil {
+		reqAddr = reqAddr.WithZone("").Unmap()
+	}
+
+	for _, entry := range entries {
+		if entry == "*" {
+			return true
+		}
+		// CIDR rule (e.g. 127.0.0.0/8, 10.0.0.0/8, fc00::/7)
+		if strings.ContainsRune(entry, '/') {
+			if pfx, perr := netip.ParsePrefix(entry); perr == nil && isIP == nil {
+				if pfx.Contains(reqAddr) {
+					return true
+				}
+			}
+			continue
+		}
+		// Optional literal port on rule (e.g. 127.0.0.1:8080, example.com:8443, [::1]:8080)
+		ruleHost := entry
+		rulePort := ""
+		if rh, rp, serr := net.SplitHostPort(entry); serr == nil {
+			ruleHost, rulePort = rh, rp
+		} else {
+			ruleHost = strings.TrimPrefix(strings.TrimSuffix(entry, "]"), "[")
+		}
+		if rulePort != "" && rulePort != port {
+			continue
+		}
+		// IP literal rule (e.g. 127.0.0.1, ::1)
+		if ruleAddr, aerr := netip.ParseAddr(ruleHost); aerr == nil {
+			if isIP == nil && ruleAddr.WithZone("").Unmap() == reqAddr {
+				return true
+			}
+			continue
+		}
+		// Wildcard prefix (*.example.com) or leading dot (.example.com): subdomains only
+		if strings.HasPrefix(ruleHost, "*.") {
+			suffix := strings.TrimSuffix(ruleHost[1:], ".") // ".example.com"
+			if suffix != "" && strings.HasSuffix(hostLower, suffix) {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(ruleHost, ".") {
+			suffix := strings.TrimSuffix(ruleHost, ".")
+			if suffix != "" && strings.HasSuffix(hostLower, suffix) {
+				return true
+			}
+			continue
+		}
+		// Bare domain rule (example.com): matches exact domain and subdomains (matches httpproxy)
+		cleanRule := strings.TrimSuffix(ruleHost, ".")
+		if cleanRule == "" {
+			continue
+		}
+		if hostLower == cleanRule || strings.HasSuffix(hostLower, "."+cleanRule) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildToolProxyFunc(proxyURL, noProxy string) (func(*http.Request) (*url.URL, error), error) {
+	trimmed := strings.TrimSpace(proxyURL)
+	if trimmed == "" || isDirectProxySentinel(trimmed) {
+		return nil, nil
+	}
+	u, err := validateToolProxyURL(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	entries := splitToolNoProxyEntries(noProxy)
+	return func(req *http.Request) (*url.URL, error) {
+		if req != nil && len(entries) > 0 && matchesToolNoProxy(req.URL, req.Host, entries) {
+			return nil, nil
+		}
+		return u, nil
+	}, nil
+}
+
 // newFetchClient returns an HTTP client honoring the proxy / TLS config.
 //
 // F196/R155: this client dialed with a bare &http.Client{} / &http.Transport{},
@@ -85,9 +296,25 @@ func newFetchClient(cfg WebFetchConfig) *http.Client {
 	// (dial guard + request-level target check). The guard must be the outer layer —
 	// assigning tr.Proxy after it would overwrite the request check.
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if cfg.Proxy != "" {
-		if pu, err := url.Parse(cfg.Proxy); err == nil {
-			tr.Proxy = http.ProxyURL(pu)
+	proxyRaw := strings.TrimSpace(cfg.Proxy)
+	switch {
+	case proxyRaw == "":
+		if cfg.DisableEnvProxy {
+			tr.Proxy = nil
+		}
+	case isDirectProxySentinel(proxyRaw):
+		tr.Proxy = nil
+	default:
+		if pfn, err := buildToolProxyFunc(proxyRaw, cfg.NoProxy); err == nil && pfn != nil {
+			tr.Proxy = pfn
+		} else {
+			proxyErr := err
+			if proxyErr == nil {
+				proxyErr = fmt.Errorf("invalid proxy URL %q", maskToolProxyURL(proxyRaw))
+			}
+			tr.Proxy = func(*http.Request) (*url.URL, error) {
+				return nil, proxyErr
+			}
 		}
 	}
 	switch {
@@ -169,13 +396,23 @@ func staticAssetExt(rawURL string) string {
 
 func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *ToolContext) (Result, error) {
 	client := newFetchClient(cfg)
-	// direct is the no-proxy fallback used when a proxied fetch fails for a
-	// proxy-caused reason (closed tunnel / failed CONNECT / TLS or HTTP2 mismatch):
-	// it bypasses the configured proxy so a recording/MITM hiccup doesn't fail an
-	// otherwise-reachable URL. nil when no proxy is configured (nothing to bypass).
-	var direct *http.Client
-	if cfg.Proxy != "" {
-		direct = newFetchClient(WebFetchConfig{InsecureTLS: cfg.InsecureTLS})
+	// fallback is ONLY built in MITM recording mode (cfg.CACert != ""): if the
+	// local MITM recorder hits a protocol/TLS/H2 hiccup, degrade to FallbackProxy
+	// (the underlying Mihomo/manual egress proxy) — or strict direct (with
+	// DisableEnvProxy: true) when no egress proxy is active. When cfg.CACert == ""
+	// (direct to Mihomo or manual global_proxy), NEVER build a bypass client so a
+	// proxy failure can never silently leak the host's real IP.
+	var fallback *http.Client
+	proxyRaw := strings.TrimSpace(cfg.Proxy)
+	if proxyRaw != "" && !isDirectProxySentinel(proxyRaw) && strings.TrimSpace(cfg.CACert) != "" {
+		fbProxy := strings.TrimSpace(cfg.FallbackProxy)
+		fbDirect := fbProxy == "" || isDirectProxySentinel(fbProxy)
+		fallback = newFetchClient(WebFetchConfig{
+			Proxy:           fbProxy,
+			NoProxy:         cfg.NoProxy,
+			DisableEnvProxy: fbDirect,
+			InsecureTLS:     cfg.InsecureTLS,
+		})
 	}
 	return func(ctx context.Context, input json.RawMessage, _ *ToolContext) (Result, error) {
 		var in struct {
@@ -199,16 +436,15 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		}
 		req.Header.Set("user-agent", "norma/0.4")
 		resp, err := client.Do(req)
-		// One direct retry when the proxied attempt failed for a proxy-caused reason.
-		// A non-proxy error (bad host, caller timeout/cancel) is returned as-is — a
-		// direct retry wouldn't fix it. The direct response is NOT captured by the proxy.
-		if err != nil && direct != nil && proxyLikelyErr(err) {
+		// One MITM-degradation retry ONLY when MITM mode (CACert != "") failed for
+		// a proxy-caused reason. Non-MITM egress proxies never fall back to direct.
+		if err != nil && fallback != nil && proxyLikelyErr(err) {
 			if r2, e2 := http.NewRequestWithContext(cctx, http.MethodGet, in.URL, nil); e2 == nil {
 				r2.Header.Set("user-agent", "norma/0.4")
-				if resp2, err2 := direct.Do(r2); err2 == nil {
+				if resp2, err2 := fallback.Do(r2); err2 == nil {
 					resp, err = resp2, nil
 				} else {
-					err = err2 // surface the direct failure (more representative of the target)
+					err = err2 // surface the fallback failure (more representative of the target)
 				}
 			}
 		}

@@ -22,7 +22,7 @@ func TodoReminderMessage(listText string) Message {
 	b.WriteString("\n\nHere are the existing contents of your todo list:\n\n")
 	b.WriteString(listText)
 	b.WriteString("\n</system-reminder>")
-	return Message{Role: RoleUser, Content: []ContentBlock{TextBlock(b.String())}}
+	return Message{Role: RoleUser, Content: []ContentBlock{TextBlock(b.String())}, HarnessInjected: true}
 }
 
 // IsTodoReminder reports whether m is a todo-reminder message (used to derive the

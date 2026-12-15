@@ -140,7 +140,7 @@ func PairToolBlocks(msgs []Message) []Message {
 			kept = append(kept, b)
 		}
 		if len(kept) > 0 {
-			out = append(out, Message{Role: m.Role, Content: kept})
+			out = append(out, Message{Role: m.Role, Content: kept, HarnessInjected: m.HarnessInjected})
 		}
 	}
 	return out

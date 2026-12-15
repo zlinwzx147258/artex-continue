@@ -472,3 +472,15 @@ func applyIntegrityPolicy(policy IntegrityPolicy, current integrityLevel, exe st
 		log.Printf("[integrity] integrity=medium：已提升到 %s。", after)
 	}
 }
+
+// isProcessLowIntegrity reports whether the running process is configured or
+// actually executing below Medium integrity on Windows. Used to surface an
+// actionable integrity_warning in /api/proxy/status when Mihomo/TUN runs under
+// a sandboxed Low token.
+func isProcessLowIntegrity() bool {
+	if strings.EqualFold(strings.TrimSpace(config.Integrity()), "low") {
+		return true
+	}
+	lvl, err := currentIntegrityLevel()
+	return err == nil && !lvl.AtLeastMedium()
+}

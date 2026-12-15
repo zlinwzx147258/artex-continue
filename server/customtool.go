@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/safedial"
 	actool "github.com/Autumn-27/norma/tool"
@@ -581,28 +582,43 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 }
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
-// (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
+// (direct). use_recording_proxy routes through the active system egress/recording
+// proxy + trusts its MITM CA when capture is on.
 // Fails closed (returns error) when a configured proxy URL is invalid or unsupported (B-32).
 func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, error) {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy && s.m != nil {
 		if addr := s.m.ProxyAddr(); addr != "" {
-			proxyStr = "http://" + addr
+			if strings.Contains(addr, "://") {
+				proxyStr = addr
+			} else {
+				proxyStr = "http://" + addr
+			}
 			caFile = s.m.ProxyCACert()
 		}
 	}
-	if proxyStr == "" {
+	if proxyStr == "" || traffic.IsDirectSentinel(proxyStr) {
+		if traffic.IsDirectSentinel(proxyStr) || (s.m != nil && s.m.DisableEnvProxy()) {
+			return &http.Transport{Proxy: nil}, nil
+		}
 		return nil, nil
 	}
-	pu, err := parseProxyURL(proxyStr)
+	noProxy := ""
+	if s.m != nil {
+		noProxy = s.m.NoProxy()
+	}
+	proxyFn, err := traffic.ProxyFunc(proxyStr, noProxy)
 	if err != nil {
 		return nil, err
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
+	tr := &http.Transport{Proxy: proxyFn}
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
-			pool := x509.NewCertPool()
+			pool, err := x509.SystemCertPool()
+			if err != nil || pool == nil {
+				pool = x509.NewCertPool()
+			}
 			if pool.AppendCertsFromPEM(pem) {
 				tr.TLSClientConfig = &tls.Config{RootCAs: pool}
 			}

@@ -309,7 +309,8 @@ func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 
 	// 顶栏提示走缓存（默认）；用户点"检查更新"时带 force=1 强制回源。
 	force := r.URL.Query().Get("force") != ""
-	client := selfupdate.NewClient(s.m.GlobalProxy())
+	updateProxy, _ := s.m.EffectiveSelfUpdateProxy()
+	client := selfupdate.NewClient(updateProxy)
 	defer selfupdate.CloseIdleConnections(client) // 短命 client：确定性回收空闲连接
 	rel, err := relCache.get(r.Context(), client, force)
 	if err != nil {
@@ -374,7 +375,8 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// 走缓存：确保装上的就是用户在界面上看到并确认的那个版本。
-	client := selfupdate.NewClient(s.m.GlobalProxy())
+	updateProxy, _ := s.m.EffectiveSelfUpdateProxy()
+	client := selfupdate.NewClient(updateProxy)
 	defer selfupdate.CloseIdleConnections(client) // 短命 client：确定性回收空闲连接
 	rel, err := relCache.get(r.Context(), client, false)
 	if err != nil {

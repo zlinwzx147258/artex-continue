@@ -249,6 +249,20 @@ type ContextView interface {
 	View(ctx context.Context, msgs []llm.Message) []llm.Message
 }
 
+// summaryPrefixSetter is optionally implemented by compaction.Compactor so
+// AutoCompact's summarization call can fork the parent session's System,
+// DynamicBoundary, Tools, and SystemReminder prefix instead of starting cold (F405).
+type summaryPrefixSetter interface {
+	SetSummaryPrefix(system []string, dynamicBoundary int, tools []llm.ToolSchema, systemReminder string)
+}
+
+// apiCallRecorder is optionally implemented by compaction.Compactor to track
+// when the previous model API response completed for MicroCompact's cache-idle
+// gate (F405).
+type apiCallRecorder interface {
+	RecordAPICall(at time.Time)
+}
+
 // Recorder receives conversation events for durable transcript persistence
 // (implemented in package transcript). RecordMessage fires once per new message
 // in birth order; usage carries the token delta attributed to that turn
@@ -484,7 +498,7 @@ func (l *loop) injectTaskNotifications() bool {
 		}
 		b.WriteString(n.String())
 	}
-	msg := llm.UserText(b.String())
+	msg := llm.HarnessUserText(b.String())
 	l.messages = append(l.messages, msg)
 	l.record(msg, llm.Usage{})
 	return true
@@ -576,6 +590,11 @@ func (l *loop) run() {
 		if len(l.in.DeferredTools) > 0 {
 			schemas = filterToolSchemas(schemas, l.in.DeferredTools)
 		}
+	}
+	// F405: Hand the session's immutable prompt prefix (System, DynamicBoundary,
+	// Tools, SystemReminder) to Compactor so AutoCompact forks the cached prefix.
+	if setter, ok := l.in.Compactor.(summaryPrefixSetter); ok {
+		setter.SetSummaryPrefix(l.in.System, l.in.DynamicBoundary, schemas, l.in.SystemReminder)
 	}
 	l.turnCount = 1 // the first model call is turn 1
 	l.boundaryCount = countBoundaries(l.messages)
@@ -1007,9 +1026,10 @@ func (l *loop) settleToolsExpired() bool {
 }
 
 // beginSettlement enters the wrap-up phase when configured: injects the caller's
-// prompt as a user turn and hides DisabledTools, so a budget-terminated run can
-// checkpoint its findings. Returns false when no settlement is configured (caller
-// then finishes immediately).
+// prompt as a harness-injected user turn and enforces DisabledTools at execution
+// time (keeping req.Tools byte-stable for KV prefix caching; F405), so a
+// budget-terminated run can checkpoint its findings. Returns false when no
+// settlement is configured (caller then finishes immediately).
 func (l *loop) beginSettlement(reason TerminalReason, schemas *[]llm.ToolSchema) bool {
 	s := l.in.Settlement
 	if s == nil {
@@ -1019,7 +1039,7 @@ func (l *loop) beginSettlement(reason TerminalReason, schemas *[]llm.ToolSchema)
 	if prompt == "" {
 		return false
 	}
-	msg := llm.UserText(prompt)
+	msg := llm.HarnessUserText(prompt)
 	l.messages = append(l.messages, msg)
 	l.record(msg, llm.Usage{})
 	l.settling = true
@@ -1028,9 +1048,12 @@ func (l *loop) beginSettlement(reason TerminalReason, schemas *[]llm.ToolSchema)
 	// F243: the prose-nudge guard is scoped to THIS wrap-up phase.
 	l.settleWroteBack = false
 	l.settleProseNudges = 0
-	if len(s.DisabledTools) > 0 {
-		*schemas = filterToolSchemas(*schemas, s.DisabledTools)
-	}
+	// F405: Do NOT strip s.DisabledTools from *schemas (req.Tools). Tools sit at
+	// offset 0 of the prompt template, so removing tools at peak context busts
+	// 100% of the KV prefix cache. Settlement.DisabledTools is already enforced
+	// at runtime by newStreamExec + execOneUnsafe (streaming.go:69-75,
+	// tools.go:100-157), which rejects disabled tool calls explicitly.
+	_ = schemas
 	return true
 }
 
@@ -1544,6 +1567,11 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 	if err != nil {
 		return asst, exec, stopReason, err, false, false
 	}
+	// F405: Record API completion before waiting on tools so long-running tools
+	// accurately reflect elapsed prompt-cache idle time on the next turn.
+	if rec, ok := l.in.Compactor.(apiCallRecorder); ok {
+		rec.RecordAPICall(time.Now())
+	}
 	// Drain tools to completion (or synthesize on abort).
 	cs, ab := exec.finish()
 	if cs {
@@ -1566,6 +1594,9 @@ func (l *loop) completeAndExecute(req llm.CompletionRequest) (asst llm.Message, 
 		return asst, exec, "", cerr, false, false
 	}
 	l.usage.Add(usage)
+	if rec, ok := l.in.Compactor.(apiCallRecorder); ok {
+		rec.RecordAPICall(time.Now())
+	}
 	asst = msg
 	stopReason = sr
 	for _, b := range msg.Content {

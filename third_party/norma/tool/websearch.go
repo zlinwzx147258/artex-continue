@@ -54,9 +54,15 @@ type WebSearchConfig struct {
 	DeepSeekBaseURL string
 	DeepSeekAPIKey  string
 	DeepSeekModel   string
-	// Proxy, when set, routes search requests through this http(s) proxy URL —
-	// useful when the search endpoint is only reachable via a proxy. Empty = direct.
+	// Proxy, when set, routes search requests through this proxy URL
+	// (http/https/socks5/socks5h) — useful when the search endpoint is only
+	// reachable via a proxy. Empty or "direct" = direct (subject to DisableEnvProxy).
 	Proxy string
+	// NoProxy specifies optional NO_PROXY exclusions honored when Proxy is active.
+	NoProxy string
+	// DisableEnvProxy, when true and Proxy is empty (or "direct"), clears
+	// Transport.Proxy = nil so host OS HTTP_PROXY/HTTPS_PROXY vars cannot hijack it.
+	DisableEnvProxy bool
 	// CACert / InsecureTLS mirror WebFetchConfig: trust a proxy's CA in addition
 	// to the system roots (CACert), or skip TLS verification entirely (InsecureTLS).
 	// Prefer CACert. See WebFetchConfig for the full semantics.
@@ -106,7 +112,19 @@ func newSearchProvider(cfg WebSearchConfig) (searchProvider, error) {
 	if backend == "" {
 		backend = "ddgs"
 	}
-	client := newFetchClient(WebFetchConfig{Proxy: cfg.Proxy, CACert: cfg.CACert, InsecureTLS: cfg.InsecureTLS})
+	proxyRaw := strings.TrimSpace(cfg.Proxy)
+	if proxyRaw != "" && !isDirectProxySentinel(proxyRaw) {
+		if _, err := validateToolProxyURL(proxyRaw); err != nil {
+			return nil, fmt.Errorf("web_search: %w", err)
+		}
+	}
+	client := newFetchClient(WebFetchConfig{
+		Proxy:           cfg.Proxy,
+		NoProxy:         cfg.NoProxy,
+		DisableEnvProxy: cfg.DisableEnvProxy,
+		CACert:          cfg.CACert,
+		InsecureTLS:     cfg.InsecureTLS,
+	})
 	switch backend {
 	case "ddgs":
 		return &ddgsProvider{client: client, endpoint: ddgsEndpoint}, nil

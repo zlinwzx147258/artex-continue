@@ -54,6 +54,9 @@ type anthropicContentBlock struct {
 
 	// image
 	Source *anthropicImageSource `json:"source,omitempty"`
+
+	// prompt-cache breakpoint (F405)
+	CacheControl map[string]any `json:"cache_control,omitempty"`
 }
 
 type anthropicMessage struct {
@@ -136,9 +139,10 @@ type anthropicOutputConfig struct {
 }
 
 type anthropicTool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"input_schema"`
+	Name         string         `json:"name"`
+	Description  string         `json:"description"`
+	InputSchema  map[string]any `json:"input_schema"`
+	CacheControl map[string]any `json:"cache_control,omitempty"`
 }
 
 func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
@@ -208,6 +212,7 @@ func (p *anthropicProvider) buildBodyCtx(ctx context.Context, req CompletionRequ
 	for _, t := range req.Tools {
 		body.Tools = append(body.Tools, anthropicTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 	}
+	applyAnthropicCacheBreakpoints(&body)
 	if thinkingType != "" {
 		body.Thinking = &anthropicThinking{Type: thinkingType}
 	}
@@ -237,6 +242,43 @@ func buildAnthropicSystem(req CompletionRequest) []anthropicSystemBlock {
 	return []anthropicSystemBlock{
 		{Type: "text", Text: joinSystem(req.System[:b]), CacheControl: map[string]any{"type": "ephemeral"}},
 		{Type: "text", Text: joinSystem(req.System[b:])},
+	}
+}
+
+// applyAnthropicCacheBreakpoints adds ephemeral prompt-cache breakpoints on the
+// last tool definition (when tools are present) and on the last eligible content
+// block of the trailing message, keeping total cache_control blocks (including
+// system) within Anthropic's 4-breakpoint limit (F405).
+func applyAnthropicCacheBreakpoints(body *anthropicReq) {
+	const maxBreakpoints = 4
+	used := 0
+	for _, sb := range body.System {
+		if sb.CacheControl != nil {
+			used++
+		}
+	}
+	ephemeral := func() map[string]any { return map[string]any{"type": "ephemeral"} }
+	if used < maxBreakpoints && len(body.Tools) > 0 {
+		body.Tools[len(body.Tools)-1].CacheControl = ephemeral()
+		used++
+	}
+	if used < maxBreakpoints && len(body.Messages) > 0 {
+		// Walk backwards from the last message to mark the final cacheable block.
+		// Anthropic rejects cache_control on thinking blocks and empty text blocks.
+		for mi := len(body.Messages) - 1; mi >= 0; mi-- {
+			content := body.Messages[mi].Content
+			for bi := len(content) - 1; bi >= 0; bi-- {
+				b := content[bi]
+				if b.Type == "thinking" {
+					continue
+				}
+				if b.Type == "text" && b.Text == "" {
+					continue
+				}
+				content[bi].CacheControl = ephemeral()
+				return
+			}
+		}
 	}
 }
 

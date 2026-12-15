@@ -9,6 +9,7 @@ import {
   FileText,
   FolderOpen,
   FolderSync,
+  Globe,
   LayoutDashboard,
   type LucideIcon,
   MessageSquare,
@@ -90,6 +91,7 @@ export const sidebarItems: NavGroup[] = [
     label: "系统",
     items: [
       { id: "llm", title: "LLM", url: "/system/llm", icon: Brain },
+      { id: "proxy", title: "网络代理", url: "/system/proxy", icon: Globe },
       { id: "agents", title: "Agent", url: "/system/agents", icon: Bot },
       { id: "prompts", title: "提示词管理", url: "/system/prompts", icon: FileText },
       { id: "mcp", title: "MCP", url: "/system/mcp", icon: Plug },

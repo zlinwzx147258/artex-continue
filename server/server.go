@@ -57,11 +57,12 @@ type Server struct {
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)
 	// installed by applyLLM. Task routers use it after an explicit chain is cleared.
-	llmProv   llm.Provider
-	llmDirect llm.Provider // concrete global provider, before any failover pool
-	llmCfg    agent.Config // current LLM config (key not exposed)
-	llmOn     bool
-	llmProf   string // active LLM profile name (for llmrec tagging)
+	llmProv     llm.Provider
+	llmDirect   llm.Provider // concrete global provider, before any failover pool
+	llmCfg      agent.Config // current LLM config (key not exposed)
+	llmRawProxy string       // stored raw proxy setting ("", "direct", or URL) for active profile
+	llmOn       bool
+	llmProf     string // active LLM profile name (for llmrec tagging)
 
 	// chatBusy guards the per-task main-agent run: the chat handler launches the
 	// agent on the server's background ctx (not the request ctx) and returns
@@ -308,7 +309,7 @@ func NewE(ctx context.Context, m *Manager, skillDir string, dataDir string, keyD
 			}
 			return a.TaskTimeoutWrapupMaxTurns, true
 		}
-		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
+		wireAgentAugmentWithManager(m.pg, m, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		domainReg := buildDomainReg(m.pg, m.Assets())
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
@@ -464,11 +465,16 @@ func (s *Server) agentRunSeconds(key string) int {
 
 // loadLLMConfig reads the active LLM profile from PG (llm_profiles).
 func (s *Server) loadLLMConfig() (agent.Config, bool) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return agent.Config{}, false
+	}
 	p, err := s.m.pg.ActiveProfile()
 	if err != nil || p == nil {
 		return agent.Config{}, false
 	}
-	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	effProxy, _ := s.m.EffectiveLLMProxy(p.Proxy, p.BaseURL)
+	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, effProxy)
+	cfg.NoProxy = s.m.NoProxy()
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
@@ -482,6 +488,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	}
 	s.cfgMu.Lock()
 	s.llmProf = p.Name
+	s.llmRawProxy = strings.TrimSpace(p.Proxy)
 	s.cfgMu.Unlock()
 	return cfg, true
 }
@@ -620,7 +627,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	// chat agent serves MANY custom agents by key → it holds the GLOBAL opts
 	// (backend/key) and gates Enabled per-conversation-agent at Chat time. 对话始终用激活配置。
 	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, tx, win) // chat page runner
-	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	s.chatAgent.SetProxyConfig(s.m.AgentProxyConfig(true))
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
@@ -642,11 +649,16 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 // loadProfileConfig builds an agent.Config from a specific profile id (with its key).
 // ok=false when the profile is missing or has no api key.
 func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return agent.Config{}, false
+	}
 	p, err := s.m.pg.ProfileByID(id)
 	if err != nil || p == nil {
 		return agent.Config{}, false
 	}
-	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
+	effProxy, _ := s.m.EffectiveLLMProxy(p.Proxy, p.BaseURL)
+	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, effProxy)
+	cfg.NoProxy = s.m.NoProxy()
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
@@ -761,7 +773,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
-	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	ca.SetProxyConfig(s.m.AgentProxyConfig(true))
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
@@ -788,6 +800,35 @@ func (s *Server) invalidateProfileAgents() {
 	s.provCacheGen++
 	s.provByProfile = map[int64]*provEntry{}
 	s.provCacheMu.Unlock()
+	s.invalidateTaskAgents()
+}
+
+// refreshEgressAndAgents propagates egress/Mihomo/NO_PROXY/capture changes to
+// all runtime subsystems and rebuilds cached LLM providers, profile chat agents,
+// and task agent bundles (C5).
+func (s *Server) refreshEgressAndAgents() {
+	if s == nil {
+		return
+	}
+	if s.m != nil {
+		s.m.syncEgressRuntime()
+	}
+	s.invalidateProfileAgents()
+	if s.m != nil && s.m.pg != nil {
+		if _, ok := s.loadLLMConfig(); ok {
+			s.reapplyActiveProfile()
+			s.invalidateTaskAgents()
+			return
+		}
+	}
+	s.cfgMu.Lock()
+	cfg, on := s.llmCfg, s.llmOn
+	s.cfgMu.Unlock()
+	if on {
+		if err := s.applyLLM(cfg); err != nil {
+			log.Printf("[proxy] rebuild LLM agents failed: %v", err)
+		}
+	}
 	s.invalidateTaskAgents()
 }
 
@@ -955,6 +996,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
+	// F406: 统一出网代理与 Mihomo 内核控制中心 API（全部受 requireAuth 保护）
+	s.registerProxyRoutes(mux)
 	// 漏洞 IM 推送。渠道是「多实例 + 各自过滤规则」的资源，因此独立成一组
 	// REST 接口，而不是塞进扁平的 /api/settings 键值里。
 	mux.HandleFunc("GET /api/notify/meta", s.notifyMeta)
@@ -1586,6 +1629,7 @@ func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 		"model":            s.llmCfg.Model,
 		"base_url":         s.llmCfg.BaseURL,
 		"proxy":            s.llmCfg.Proxy,
+		"proxy_masked":     traffic.MaskProxyURL(s.llmCfg.Proxy),
 		"key_set":          s.llmCfg.APIKey != "",
 		"rate_per_second":  s.llmCfg.RatePerSecond,
 		"rate_per_minute":  s.llmCfg.RatePerMinute,
@@ -1613,6 +1657,10 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if err := traffic.ValidateProxySetting(req.Proxy); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
@@ -1632,8 +1680,13 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "api_key required")
 		return
 	}
-	// Validate provider construction before persisting it as the active profile.
-	if _, err := cfg.NewProvider(); err != nil {
+	// Validate provider construction with the resolved effective proxy before persisting.
+	checkCfg := cfg
+	if s.m != nil {
+		checkCfg.Proxy, _ = s.m.EffectiveLLMProxy(req.Proxy, req.BaseURL)
+		checkCfg.NoProxy = s.m.NoProxy()
+	}
+	if _, err := checkCfg.NewProvider(); err != nil {
 		writeErr(w, 400, "provider init failed: "+err.Error())
 		return
 	}
@@ -1642,11 +1695,12 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.invalidateProfileAgents()
-	if _, ok := s.loadLLMConfig(); !ok {
+	loadedCfg, ok := s.loadLLMConfig()
+	if !ok {
 		writeErr(w, 500, "saved provider is unavailable")
 		return
 	}
-	if err := s.applyLLM(cfg); err != nil {
+	if err := s.applyLLM(loadedCfg); err != nil {
 		writeErr(w, 400, "provider init failed: "+err.Error())
 		return
 	}
@@ -1704,19 +1758,23 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// 否则调用方可用 stored key + http://同主机 + proxy=http://attacker 明文窃取密钥。
 	// 用户自己在表单里填了 key 时不受限（那是调用者自己的凭据）。
 	keyFromProfile := false
+	keyFromGlobal := false
 	profileBaseURL := ""
 	profileProxy := ""
+	storedRawProxy := ""
 	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "") {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if cfg.APIKey == "" {
-				cfg.APIKey = p.APIKey
-				keyFromProfile = cfg.APIKey != ""
+		if s.m != nil && s.m.pg != nil {
+			if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+				if cfg.APIKey == "" {
+					cfg.APIKey = p.APIKey
+					keyFromProfile = cfg.APIKey != ""
+				}
+				if cfg.SessionHeaderKey == "" {
+					cfg.SessionHeaderKey = p.SessionHeaderKey
+				}
+				profileBaseURL = p.BaseURL
+				profileProxy = strings.TrimSpace(p.Proxy)
 			}
-			if cfg.SessionHeaderKey == "" {
-				cfg.SessionHeaderKey = p.SessionHeaderKey
-			}
-			profileBaseURL = p.BaseURL
-			profileProxy = strings.TrimSpace(p.Proxy)
 		}
 	}
 	if keyFromProfile {
@@ -1734,15 +1792,17 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		cfg.APIKey = s.llmCfg.APIKey
 		storedBaseURL := s.llmCfg.BaseURL
 		storedProxy := strings.TrimSpace(s.llmCfg.Proxy)
+		storedRawProxy = strings.TrimSpace(s.llmRawProxy)
 		s.cfgMu.Unlock()
 		// R55 §2.1 + F402 (B-01): 只要 key 来自服务端存储，base_url 必须同协议同主机，
 		// 且不得注入不同于已存配置的 proxy。
 		if cfg.APIKey != "" {
+			keyFromGlobal = true
 			if err := checkProfileBaseURLHost(req.BaseURL, storedBaseURL); err != nil {
 				writeErr(w, 400, err.Error())
 				return
 			}
-			if reqProxy := strings.TrimSpace(req.Proxy); reqProxy != "" && reqProxy != storedProxy {
+			if reqProxy := strings.TrimSpace(req.Proxy); reqProxy != "" && reqProxy != storedProxy && reqProxy != storedRawProxy {
 				writeErr(w, 400, "使用已保存的 API Key 时不可修改代理地址；如需更换代理，请同时重新填写 API Key")
 				return
 			}
@@ -1751,6 +1811,24 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	if cfg.APIKey == "" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
 		return
+	}
+	// Resolve effective transport proxy AFTER B-01 validation passes so inherit
+	// ("") profiles test through Mihomo when mihomo_proxy_llm=true, while honoring
+	// "direct" and NO_PROXY loopback exclusions.
+	rawProxy := strings.TrimSpace(req.Proxy)
+	if keyFromProfile && rawProxy == "" {
+		rawProxy = profileProxy
+	} else if keyFromGlobal && rawProxy == "" {
+		rawProxy = storedRawProxy
+	}
+	if s.m != nil {
+		effProxy, _ := s.m.EffectiveLLMProxy(rawProxy, cfg.BaseURL)
+		cfg.Proxy = effProxy
+		cfg.NoProxy = s.m.NoProxy()
+	} else if traffic.IsDirectSentinel(rawProxy) {
+		cfg.Proxy = ""
+	} else {
+		cfg.Proxy = rawProxy
 	}
 	// 重试参数【不】带进连接测试:测试有 30s 硬超时,把配置的重试次数/长间隔叠上去
 	// 只会让一个本来能用的端点测成"超时失败"。测试看的是"这个端点通不通",重试节奏
@@ -3627,9 +3705,14 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		Order:   q.Get("order"),
 	}, page, size)
 	count, _ := tr.Count() // global total, for the stat card
+	captureOn := s.m.TrafficEnabled()
+	trafficProxy := ""
+	if captureOn {
+		trafficProxy = traffic.MaskProxyURL(s.m.ProxyAddr())
+	}
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
+		"enabled":   captureOn, // reflect the capture toggle
+		"proxy":     trafficProxy,
 		"count":     count,   // total recorded (unfiltered)
 		"total":     matched, // rows matching the current filter (for pagination)
 		"page":      page,
@@ -3810,6 +3893,9 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
+	mihomoCfg := s.m.MihomoConfig()
+	mihomoSvc := s.m.MihomoService()
+	mihomoRunning := mihomoSvc != nil && mihomoSvc.Running()
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3818,8 +3904,21 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_backend":       backend,
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":         proxy,                       // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":             s.m.GlobalProxy(),           // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
+		"web_search_proxy":         proxy,             // 独立出口代理(http/https/socks5/socks5h | "direct" | "")
+		"global_proxy":             s.m.GlobalProxy(), // 手动全局出口代理(http/https/socks5/socks5h)，空=未配置
+		"global_proxy_masked":      traffic.MaskProxyURL(s.m.GlobalProxy()),
+		"egress_mode":              s.m.EgressMode(), // "direct" | "manual" | "mihomo"
+		"no_proxy":                 s.m.NoProxy(),    // 规范化 NO_PROXY 列表
+		"mihomo_running":           mihomoRunning,
+		"mihomo_mode":              mihomoCfg.Mode,
+		"mihomo_mixed_port":        mihomoCfg.MixedPort,
+		"mihomo_proxy_workers":     mihomoCfg.ProxyWorkers,
+		"mihomo_proxy_llm":         mihomoCfg.ProxyLLM,
+		"mihomo_proxy_web_search":  mihomoCfg.ProxyWebSearch,
+		"mihomo_proxy_self_update": mihomoCfg.ProxySelfUpdate,
+		"mihomo_proxy_mcp_remote":  mihomoCfg.ProxyMCPRemote,
+		"mihomo_proxy_notify":      mihomoCfg.ProxyNotify,
+		"mihomo_proxy_enrich_dns":  mihomoCfg.ProxyEnrichDNS,
 		"python_interpreter":       strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
 		"workers":                  s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
 		"task_concurrency_enabled": concOn,                      // 任务并发上限开关(默认关)
@@ -3895,8 +3994,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		WebSearchBackend *string `json:"web_search_backend"`
 		BraveKey         *string `json:"brave_search_api_key"`
 		TavilyKey        *string `json:"tavily_search_api_key"`
-		WebSearchProxy   *string `json:"web_search_proxy"`   // 独立出口代理(http/https/socks5)；null=不改，""=清空
-		GlobalProxy      *string `json:"global_proxy"`       // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
+		WebSearchProxy   *string `json:"web_search_proxy"`   // 独立出口代理(http/https/socks5/socks5h | "direct" | "")；null=不改
+		GlobalProxy      *string `json:"global_proxy"`       // 手动全局出口代理(http/https/socks5/socks5h)；null=不改，""=清空
+		EgressMode       *string `json:"egress_mode"`        // 统一出口模式("direct" | "manual" | "mihomo")
+		NoProxy          *string `json:"no_proxy"`           // NO_PROXY 绕过列表
+		MihomoProxyLLM   *bool   `json:"mihomo_proxy_llm"`   // Mihomo 是否接管继承模式的 LLM 供应商流量
 		PythonInterp     *string `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
 		Workers          *int    `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
 		// 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
@@ -4048,6 +4150,35 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.WebSearchProxy != nil {
+		if err := traffic.ValidateProxySetting(*req.WebSearchProxy); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if req.EgressMode != nil {
+		if err := s.m.SetEgressMode(*req.EgressMode); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		changed = true
+	}
+	if req.NoProxy != nil {
+		if err := s.m.SetNoProxy(*req.NoProxy); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		changed = true
+	}
+	if req.MihomoProxyLLM != nil {
+		mcfg := s.m.MihomoConfig()
+		mcfg.ProxyLLM = *req.MihomoProxyLLM
+		if err := s.m.SaveMihomoConfig(mcfg); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		changed = true
+	}
 	if req.TrafficCapture != nil {
 		if err := s.m.SetTrafficEnabled(*req.TrafficCapture); err != nil {
 			writeStoreErr(w, err)
@@ -4060,6 +4191,18 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if err := s.m.SetGlobalProxy(*req.GlobalProxy); err != nil {
 			writeErr(w, 400, err.Error())
 			return
+		}
+		// Backward-compatible legacy behavior: if egress_mode was not passed and
+		// Mihomo is not active, setting/clearing global_proxy switches manual/direct.
+		if req.EgressMode == nil && s.m.EgressMode() != EgressModeMihomo {
+			targetMode := EgressModeDirect
+			if strings.TrimSpace(*req.GlobalProxy) != "" {
+				targetMode = EgressModeManual
+			}
+			if err := s.m.SetEgressMode(targetMode); err != nil {
+				writeStoreErr(w, err)
+				return
+			}
 		}
 		changed = true // capture-off egress is baked into agents at build time → rebuild
 	}
@@ -4079,38 +4222,18 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		changed = true
 	}
 	if changed {
-		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
-		s.cfgMu.Lock()
-		cfg, on := s.llmCfg, s.llmOn
-		s.cfgMu.Unlock()
-		if on {
-			if err := s.applyLLM(cfg); err != nil {
-				// applyLLM 的 err 会带 provider 构造/代理解析细节（可能含上游 URL），
-				// 与 client 无关；文案对齐「设置已保存但重配置失败」这一实际语义。
-				writeStoreErrMsg(w, err, "设置已保存，但重建 LLM 配置失败；请检查服务端日志")
-				return
-			}
-		}
+		// C5: Always sync egress runtime AND invalidate per-profile chat/provider
+		// caches + reapply active profile + invalidate task agent bundles so every
+		// agent (default, pinned, and general mode) picks up the new proxy settings.
+		s.refreshEgressAndAgents()
 	}
 	writeJSON(w, 200, s.settingsPayload())
 }
 
-// validateTestProxyURL checks an optional proxy URL supplied to test endpoints.
+// validateTestProxyURL checks an optional proxy setting supplied to test endpoints
+// ("" | "direct" | valid http/https/socks5/socks5h URL).
 func validateTestProxyURL(raw string) error {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("无效代理地址")
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https", "socks5", "socks5h":
-		return nil
-	default:
-		return fmt.Errorf("代理地址仅支持 http / https / socks5 / socks5h 协议")
-	}
+	return traffic.ValidateProxySetting(raw)
 }
 
 // testWebSearch runs a real "test" search with the given (or currently saved)
@@ -4159,25 +4282,38 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 		tavilyKey = req.TavilyKey
 		tavilyFromStored = false
 	}
-	// F402 (B-01): Prevent routing a stored API key (especially DeepSeek active
-	// profile key on http:// relays) through a caller-injected arbitrary proxy.
+	// F402 (B-01) + F406 (C10): Prevent routing a stored API key (especially DeepSeek
+	// active profile key or brave-free / tavily stored keys) through a caller-injected
+	// arbitrary proxy.
 	bTrim := strings.ToLower(strings.TrimSpace(backend))
 	usingStoredKey := (bTrim == deepSeekWebSearchBackend) ||
-		(bTrim == "brave" && braveFromStored) ||
+		((bTrim == "brave-free" || bTrim == "brave") && braveFromStored) ||
 		(bTrim == "tavily" && tavilyFromStored)
 	if usingStoredKey && proxy != "" && proxy != strings.TrimSpace(storedProxy) {
 		writeErr(w, 400, "使用已保存的 API Key 时不可修改代理地址")
 		return
 	}
-	cfg := actool.WebSearchConfig{Backend: backend, BraveAPIKey: braveKey, TavilyAPIKey: tavilyKey, Proxy: proxy}
+	var dsBaseURL, dsAPIKey, dsModel, dsProfileProxy string
+	if bTrim == deepSeekWebSearchBackend {
+		dsBaseURL, dsAPIKey, dsModel, dsProfileProxy = s.m.deepSeekSearchCredsFull()
+	}
+	effProxy, _ := s.m.ResolveWebSearchProxy(proxy, backend, dsProfileProxy, dsBaseURL)
+	cfg := actool.WebSearchConfig{
+		Backend:         backend,
+		BraveAPIKey:     braveKey,
+		TavilyAPIKey:    tavilyKey,
+		Proxy:           effProxy,
+		NoProxy:         s.m.NoProxy(),
+		DisableEnvProxy: s.m.DisableEnvProxy() || traffic.IsDirectSentinel(proxy),
+	}
 	// Hard cap so a slow/blocked proxy can't hang the request.
 	wall := 30 * time.Second
 	// deepseek 的凭据不在表单里，来自当前激活的 LLM 配置；同时它每次搜索都跑一次
 	// 模型推理，30s 的通用上限偏紧，单独放宽。这里不预判配置能不能用——测这一下
 	// 本来就是给用户自己确认的手段，真跑不通时下面的报错比预判更有信息量。
 	probeQuery := "test"
-	if strings.TrimSpace(backend) == deepSeekWebSearchBackend {
-		cfg.DeepSeekBaseURL, cfg.DeepSeekAPIKey, cfg.DeepSeekModel = s.m.deepSeekSearchCreds()
+	if bTrim == deepSeekWebSearchBackend {
+		cfg.DeepSeekBaseURL, cfg.DeepSeekAPIKey, cfg.DeepSeekModel = dsBaseURL, dsAPIKey, dsModel
 		wall = 120 * time.Second
 		// 搜索词由 DeepSeek 端的模型自行决定，"test" 太空泛会让它跳过搜索直接作答。
 		probeQuery = "DeepSeek company official website"

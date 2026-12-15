@@ -22,6 +22,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/panicsafe"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/safedial"
 
 	"github.com/miekg/dns"
@@ -46,6 +47,13 @@ type Engine struct {
 	as     *db.AssetStore
 	resolv *dnsx.DNSX
 	client *http.Client
+
+	noProxyMu       sync.RWMutex
+	noProxyFn       func() string
+	dnsMu           sync.RWMutex
+	dnsResolverFn   func() string
+	dnsResolverAddr string
+	dnsCustom       *dnsx.DNSX
 
 	jobs   chan job
 	cool   sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
@@ -91,12 +99,12 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 	e := &Engine{
 		as:     as,
 		resolv: resolv,
-		client: buildClient(proxy),
 		jobs:   make(chan job, queueSize),
 		closed: make(chan struct{}),
 		ctx:    ctx,
 		cancel: cancel,
 	}
+	e.client = buildClientWithNoProxy(proxy, e.getNoProxy)
 	for i := 0; i < workers; i++ {
 		// R218: a worker owns a goroutine stack of its own, so no caller's defer can
 		// recover a panic raised inside it. The barrier is here as a backstop; the
@@ -112,24 +120,115 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 	return e
 }
 
+// SetNoProxyFunc wires an optional dynamic NO_PROXY provider evaluated per HTTP
+// probe request alongside mandatory loopback exclusions (127.0.0.1, localhost, ::1).
+func (e *Engine) SetNoProxyFunc(fn func() string) {
+	if e == nil {
+		return
+	}
+	e.noProxyMu.Lock()
+	e.noProxyFn = fn
+	e.noProxyMu.Unlock()
+}
+
+func (e *Engine) getNoProxy() string {
+	if e == nil {
+		return ""
+	}
+	e.noProxyMu.RLock()
+	fn := e.noProxyFn
+	e.noProxyMu.RUnlock()
+	if fn == nil {
+		return ""
+	}
+	return fn()
+}
+
+// SetDNSResolverFunc wires an optional dynamic DNS resolver address provider
+// (e.g. "127.0.0.1:17853" for Mihomo's DNS listener). When fn returns a
+// non-empty host:port, doDNS queries that resolver via dnsx BaseResolvers
+// instead of dnsx.DefaultResolvers; empty string falls back to default resolvers.
+func (e *Engine) SetDNSResolverFunc(fn func() string) {
+	if e == nil {
+		return
+	}
+	e.dnsMu.Lock()
+	e.dnsResolverFn = fn
+	e.dnsResolverAddr = ""
+	e.dnsCustom = nil
+	e.dnsMu.Unlock()
+}
+
+func (e *Engine) activeResolver() *dnsx.DNSX {
+	if e == nil {
+		return nil
+	}
+	e.dnsMu.RLock()
+	fn := e.dnsResolverFn
+	e.dnsMu.RUnlock()
+	if fn == nil {
+		return e.resolv
+	}
+	addr := strings.TrimSpace(fn())
+	if addr == "" {
+		return e.resolv
+	}
+	e.dnsMu.RLock()
+	if e.dnsCustom != nil && e.dnsResolverAddr == addr {
+		r := e.dnsCustom
+		e.dnsMu.RUnlock()
+		return r
+	}
+	e.dnsMu.RUnlock()
+
+	custom, err := dnsx.New(dnsx.Options{
+		BaseResolvers: []string{addr},
+		MaxRetries:    3,
+		QuestionTypes: []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME},
+		Timeout:       4 * time.Second,
+	})
+	if err != nil {
+		log.Printf("[enrich] 自定义 DNS 解析器 %q 初始化失败，回退默认解析器：%v", addr, err)
+		return e.resolv
+	}
+	e.dnsMu.Lock()
+	e.dnsResolverAddr = addr
+	e.dnsCustom = custom
+	e.dnsMu.Unlock()
+	return custom
+}
+
 // buildClient returns an HTTP client that dials via the recording proxy (resolved
 // per-request via proxy(), so the traffic-capture toggle applies live) and skips
 // TLS verification (the proxy re-signs with its MITM CA; targets are often
 // self-signed — this is a pentest probe).
 func buildClient(proxy func() string) *http.Client {
+	return buildClientWithNoProxy(proxy, nil)
+}
+
+func buildClientWithNoProxy(proxy, noProxy func() string) *http.Client {
 	tr := &http.Transport{
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
 		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: httpTimeout,
 	}
-	if proxy != nil {
-		tr.Proxy = func(*http.Request) (*url.URL, error) {
-			p := proxy()
-			if p == "" {
-				return nil, nil // direct
-			}
-			return url.Parse(p)
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		if proxy == nil {
+			return nil, nil
 		}
+		p := strings.TrimSpace(proxy())
+		if p == "" || traffic.IsDirectSentinel(p) {
+			return nil, nil // direct
+		}
+		np := ""
+		if noProxy != nil {
+			np = noProxy()
+		}
+		pfn, err := traffic.ProxyFunc(p, np)
+		if err != nil || pfn == nil {
+			return nil, err
+		}
+		return pfn(req)
 	}
 	// Install tr.Proxy BEFORE GuardTransport so GuardRequests wraps the dynamic
 	// proxy selector as well as guarding direct dials under safedial.Posture().
@@ -289,10 +388,11 @@ func logURL(raw string) string {
 }
 
 func (e *Engine) doDNS(id int64, host string) {
-	if e.resolv == nil || (e.ctx != nil && e.ctx.Err() != nil) {
+	resolv := e.activeResolver()
+	if resolv == nil || (e.ctx != nil && e.ctx.Err() != nil) {
 		return
 	}
-	data, err := e.resolv.QueryMultiple(host)
+	data, err := resolv.QueryMultiple(host)
 	if err != nil || data == nil {
 		return
 	}

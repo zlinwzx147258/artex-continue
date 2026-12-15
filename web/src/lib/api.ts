@@ -66,6 +66,9 @@ import type {
   LLMTask,
   MCPServer,
   MCPTool,
+  MihomoConnectionsResponse,
+  MihomoLogEntry,
+  MihomoMode,
   MissingSkill,
   ModelTokenStat,
   NotificationChannel,
@@ -82,9 +85,14 @@ import type {
   PromptTemplateInput,
   PromptVar,
   PromptVersion,
+  ProxiesResponse,
+  ProxyConfigResponse,
+  ProxyConfigUpdate,
+  ProxyStatus,
   SessionTokenUsage,
   Settings,
   Severity,
+  SimpleNode,
   SkillCall,
   SkillItem,
   SSProject,
@@ -114,6 +122,7 @@ import type {
   TrafficResp,
   UpdateCheck,
   UsageStats,
+  WorkerUsage,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -1610,7 +1619,9 @@ export const api = {
   // 按模型聚合本任务的 token 用量（来自常开的 llm_usage 计量账本，逐次调用精确，
   // per-agent 绑定 / 轮询 / 中断消耗都覆盖）。
   tokensByModel: (task: string) =>
-    get<{ models: ModelTokenStat[] }>(`/llm/records/by-model?task=${encodeURIComponent(task)}`),
+    get<{ models: ModelTokenStat[]; by_worker?: WorkerUsage[] }>(
+      `/llm/records/by-model?task=${encodeURIComponent(task)}`,
+    ),
 
   // ---- 一键更新 ----
   // 检查以后端为准：下载是后端做的，浏览器能连 GitHub 而服务器连不上的情况很常见
@@ -1622,4 +1633,58 @@ export const api = {
   // 202 即返回，实际下载在后台跑，进度走 /api/update/stream。
   applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
+
+  // ---- 网络代理 / Mihomo 控制中心（F406）----
+  proxyStatus: () => get<ProxyStatus>(`/proxy/status`),
+  proxyConfig: () => get<ProxyConfigResponse>(`/proxy/config`),
+  updateProxyConfig: (body: ProxyConfigUpdate) => put<ProxyConfigResponse>(`/proxy/config`, body),
+  proxyMihomoYaml: () => get<{ yaml: string; config_source: string }>(`/proxy/mihomo/yaml`),
+  updateProxyMihomoYaml: (yaml: string) => put<{ ok: boolean; reloaded: boolean }>(`/proxy/mihomo/yaml`, { yaml }),
+  proxyFetchSubscription: (body: { url?: string; fetch_proxy?: string; save_url?: boolean }) =>
+    post<{
+      ok: boolean;
+      bytes: number;
+      reloaded: boolean;
+      subscription_url_masked?: string;
+      subscription_updated_at?: string;
+    }>(`/proxy/mihomo/subscription/fetch`, body, httpSlow),
+  proxyCompileNodes: (body: { nodes: SimpleNode[]; apply?: boolean }) =>
+    post<{ ok: boolean; yaml: string; reloaded?: boolean }>(`/proxy/mihomo/nodes/compile`, body),
+  proxyMihomoStart: () => post<ProxyStatus>(`/proxy/mihomo/start`, {}, httpSlow),
+  proxyMihomoStop: () => post<ProxyStatus>(`/proxy/mihomo/stop`, {}),
+  proxyMihomoRestart: () => post<ProxyStatus>(`/proxy/mihomo/restart`, {}, httpSlow),
+  proxyMihomoInstall: (body?: { download_url?: string; proxy_url?: string }) =>
+    post<{ ok: boolean; path: string; version: string; asset: string; release_tag?: string; bytes?: number }>(
+      `/proxy/mihomo/install`,
+      body ?? {},
+      httpNoTimeout,
+    ),
+  proxyMihomoProxies: () =>
+    get<ProxiesResponse>(`/proxy/mihomo/proxies`).then((r) => ({
+      groups: arr(r.groups),
+      nodes: arr(r.nodes),
+      proxies: r.proxies ?? {},
+    })),
+  proxyMihomoSelect: (group: string, node: string) =>
+    put<{ ok: boolean }>(`/proxy/mihomo/proxies/select`, { group, node }),
+  proxyMihomoDelay: (body: { name?: string; group?: string; url?: string; timeout_ms?: number }) =>
+    post<{ name?: string; delay_ms?: number; group?: string; delays?: Record<string, number>; error?: string }>(
+      `/proxy/mihomo/proxies/delay`,
+      body,
+      httpSlow,
+    ),
+  proxyMihomoMode: (mode: MihomoMode) => put<{ ok: boolean; mode: MihomoMode }>(`/proxy/mihomo/mode`, { mode }),
+  proxyMihomoConnections: () =>
+    get<MihomoConnectionsResponse>(`/proxy/mihomo/connections`).then((r) => ({
+      uploadTotal: r.uploadTotal ?? 0,
+      downloadTotal: r.downloadTotal ?? 0,
+      memory: r.memory,
+      connections: arr(r.connections),
+    })),
+  proxyMihomoCloseConnection: (id?: string) =>
+    del<{ ok: boolean }>(
+      id ? `/proxy/mihomo/connections?id=${encodeURIComponent(id)}` : `/proxy/mihomo/connections`,
+    ),
+  proxyMihomoLogs: (limit = 200) =>
+    get<{ logs: MihomoLogEntry[] }>(`/proxy/mihomo/logs?limit=${limit}`).then((r) => arr(r.logs)),
 };

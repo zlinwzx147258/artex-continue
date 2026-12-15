@@ -419,6 +419,7 @@ var redactExactKeyNames = map[string]bool{
 	"key": true, "keys": true, "apikey": true,
 	"dsn": true, "jwt": true, "proxy": true, "bearer": true,
 	"secret": true, "secrets": true, "secretkeys": true,
+	"mihomosecret": true, "subscriptionurl": true,
 	"credential": true, "credentials": true,
 }
 
@@ -457,6 +458,7 @@ var redactKeySuffixes = []string{
 	"apikeys", "accesstokens", "refreshtokens", "authtokens",
 	"pemkeys", "secretkeys", "privatekeys", "authkeys",
 	"passwords", "passwds", "userpasswords", "appsecrets", "clientsecrets",
+	"subscriptionurl",
 }
 
 // redactBenignPassWords are the only words allowed to end in "pass" without
@@ -1676,6 +1678,10 @@ func redactSpanHasCredWord(s string, lo, hi int) bool {
 				}
 			case 'i': // signingkey
 				if s[b2]|0x20 == 'g' && eq3('n') {
+					return true
+				}
+			case 'u': // subscriptionurl
+				if s[b2]|0x20 == 'b' && eq3('s') {
 					return true
 				}
 			}

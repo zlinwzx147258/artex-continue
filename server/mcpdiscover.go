@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -22,32 +23,97 @@ type mcpClient interface {
 
 // connectMCP dials one MCP server per its transport. Callers must Close the client.
 func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
+	return connectMCPWithManager(ctx, nil, m)
+}
+
+// connectMCPWithManager dials one MCP server with unified egress/proxy wiring:
+//   - Remote http/sse MCPs use EffectiveRemoteMCPProxy + NoProxy + DisableEnvProxy=true
+//     so local 127.0.0.1 MCPs are never hijacked by stray host OS HTTP_PROXY while
+//     remote MCPs opt into Mihomo cleanly.
+//   - Non-browser stdio MCPs inherit worker proxy env vars (HTTP_PROXY/HTTPS_PROXY/
+//     ALL_PROXY/NO_PROXY) only for keys not already defined in the MCP row's env map.
+func connectMCPWithManager(ctx context.Context, mgr *Manager, m *db.MCPServer) (mcpClient, error) {
 	switch m.Transport {
 	case "stdio":
 		if m.Command == "" {
 			return nil, fmt.Errorf("stdio 传输缺少命令")
 		}
-		return mcp.NewStdioClient(ctx, m.Name, m.Command, jsonStrMap(m.Env), jsonStrSlice(m.Args)...)
+		env := injectStdioMCPProxyEnv(mgr, m.Name, jsonStrMap(m.Env))
+		return mcp.NewStdioClient(ctx, m.Name, m.Command, env, jsonStrSlice(m.Args)...)
 	case "http":
 		if m.URL == "" {
 			return nil, fmt.Errorf("http 传输缺少 URL")
 		}
 		// env map doubles as HTTP headers (e.g. Authorization).
-		return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
+		return mcphttp.NewWithConfig(ctx, mcpHTTPConfigFor(mgr, m))
 	case "sse":
 		if m.URL == "" {
 			return nil, fmt.Errorf("sse 传输缺少 URL")
 		}
-		return mcphttp.NewSSE(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
+		return mcphttp.NewSSEWithConfig(ctx, mcpHTTPConfigFor(mgr, m))
 	default:
 		return nil, fmt.Errorf("未知传输方式 %q", m.Transport)
 	}
 }
 
+func mcpHTTPConfigFor(mgr *Manager, m *db.MCPServer) mcphttp.Config {
+	proxyURL, noProxy := "", ""
+	if mgr != nil {
+		proxyURL, _ = mgr.EffectiveRemoteMCPProxy()
+		noProxy = mgr.NoProxy()
+	}
+	return mcphttp.Config{
+		Server:          m.Name,
+		URL:             m.URL,
+		Headers:         jsonStrMap(m.Env),
+		Insecure:        m.Insecure,
+		Proxy:           proxyURL,
+		NoProxy:         noProxy,
+		DisableEnvProxy: true,
+	}
+}
+
+// injectStdioMCPProxyEnv injects worker proxy env vars into non-browser stdio
+// MCP servers when egressMode is "mihomo" (with ProxyWorkers) or "manual", only
+// for env keys not already defined in base (case-insensitive check).
+func injectStdioMCPProxyEnv(mgr *Manager, serverName string, base map[string]string) map[string]string {
+	if mgr == nil || serverName == browserMCPName {
+		return base
+	}
+	mode := mgr.EgressMode()
+	if mode != EgressModeMihomo && mode != EgressModeManual {
+		return base
+	}
+	egress := mgr.EgressProxy()
+	if egress == "" {
+		return base
+	}
+	out := make(map[string]string, len(base)+4)
+	existingUpper := make(map[string]struct{}, len(base))
+	for k, v := range base {
+		out[k] = v
+		existingUpper[strings.ToUpper(strings.TrimSpace(k))] = struct{}{}
+	}
+	setIfMissing := func(key, val string) {
+		if val == "" {
+			return
+		}
+		if _, exists := existingUpper[strings.ToUpper(key)]; exists {
+			return
+		}
+		out[key] = val
+	}
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} {
+		setIfMissing(k, egress)
+	}
+	setIfMissing("NO_PROXY", mgr.NoProxy())
+	return out
+}
+
 // discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool
 // names to mcp_tools_cache so the UI shows them without a live connection.
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
-	cl, err := connectMCP(ctx, m)
+	cl, err := connectMCPWithManager(ctx, s.m, m)
 	if err != nil {
 		return err
 	}

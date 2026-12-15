@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -194,6 +195,173 @@ func envBool(key string) bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
+// Package-level thread-safe registries for local managed proxies (e.g. ARTEX
+// MITM traffic proxy and Mihomo mixed-port) and blocked loopback endpoints
+// (e.g. Mihomo external controller).
+var (
+	addrRegistryMu       sync.RWMutex
+	managedProxyAddrs    map[string]struct{}
+	blockedLoopbackAddrs map[string]struct{}
+)
+
+// normalizeRegistryHostPort canonicalizes a host:port (or URL) for exact
+// comparison across IPv4, IPv6, IPv4-mapped IPv6 (::ffff:127.0.0.1 -> 127.0.0.1),
+// and case/trailing-dot variants of hostnames.
+func normalizeRegistryHostPort(raw string) (host, port, canonical string, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", "", false
+	}
+	scheme := ""
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" {
+			return "", "", "", false
+		}
+		scheme = strings.ToLower(u.Scheme)
+		s = u.Host
+	}
+	h, p, err := net.SplitHostPort(s)
+	if err != nil {
+		// Allow scheme URLs with implicit default ports (http=80, https=443, socks5/h=1080).
+		switch scheme {
+		case "http":
+			p = "80"
+		case "https":
+			p = "443"
+		case "socks5", "socks5h":
+			p = "1080"
+		default:
+			return "", "", "", false
+		}
+		h = s
+	}
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", "", "", false
+	}
+	h = strings.TrimSpace(h)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if h == "" {
+		return "", "", "", false
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.WithZone("").Unmap()
+		h = addr.String()
+	} else {
+		h = strings.TrimSuffix(strings.ToLower(h), ".")
+	}
+	if h == "" {
+		return "", "", "", false
+	}
+	return h, p, net.JoinHostPort(h, p), true
+}
+
+func isBlockedLoopbackLocked(h, p, norm string) bool {
+	if len(blockedLoopbackAddrs) == 0 {
+		return false
+	}
+	if _, hit := blockedLoopbackAddrs[norm]; hit {
+		return true
+	}
+	if h == "localhost" {
+		if _, hit := blockedLoopbackAddrs[net.JoinHostPort("127.0.0.1", p)]; hit {
+			return true
+		}
+		if _, hit := blockedLoopbackAddrs[net.JoinHostPort("::1", p)]; hit {
+			return true
+		}
+	}
+	return false
+}
+
+// SetManagedProxyAddrs replaces the allowlist of local managed proxy endpoints
+// (normalized host:port, e.g. "127.0.0.1:8788", "127.0.0.1:17890") that Control
+// permits dialing even under ModeStrict (ARTEX_EGRESS_STRICT=1). GuardRequests
+// still enforces CheckTarget on every HTTP destination URL.
+func SetManagedProxyAddrs(addrs []string) {
+	next := make(map[string]struct{}, len(addrs))
+	for _, raw := range addrs {
+		h, p, norm, ok := normalizeRegistryHostPort(raw)
+		if !ok {
+			continue
+		}
+		next[norm] = struct{}{}
+		if h == "localhost" {
+			next[net.JoinHostPort("127.0.0.1", p)] = struct{}{}
+			next[net.JoinHostPort("::1", p)] = struct{}{}
+		}
+	}
+	addrRegistryMu.Lock()
+	managedProxyAddrs = next
+	addrRegistryMu.Unlock()
+}
+
+// IsManagedProxyAddr reports whether hostPort matches a registered managed local
+// proxy address (and is NOT on the blocked loopback list).
+func IsManagedProxyAddr(hostPort string) bool {
+	h, p, norm, ok := normalizeRegistryHostPort(hostPort)
+	if !ok {
+		return false
+	}
+	addrRegistryMu.RLock()
+	defer addrRegistryMu.RUnlock()
+	if isBlockedLoopbackLocked(h, p, norm) {
+		return false
+	}
+	if len(managedProxyAddrs) == 0 {
+		return false
+	}
+	if _, hit := managedProxyAddrs[norm]; hit {
+		return true
+	}
+	if h == "localhost" {
+		if _, hit := managedProxyAddrs[net.JoinHostPort("127.0.0.1", p)]; hit {
+			return true
+		}
+		if _, hit := managedProxyAddrs[net.JoinHostPort("::1", p)]; hit {
+			return true
+		}
+	}
+	return false
+}
+
+// SetBlockedLoopbackAddrs replaces the blocklist of sensitive local control
+// endpoints (normalized host:port, e.g. Mihomo External Controller "127.0.0.1:19090").
+// Endpoints on this list are ALWAYS refused by Control, CheckTarget, and
+// GuardRequests — even under ModeSensitive.
+func SetBlockedLoopbackAddrs(addrs []string) {
+	next := make(map[string]struct{}, len(addrs))
+	for _, raw := range addrs {
+		h, p, norm, ok := normalizeRegistryHostPort(raw)
+		if !ok {
+			continue
+		}
+		next[norm] = struct{}{}
+		if h == "localhost" {
+			next[net.JoinHostPort("127.0.0.1", p)] = struct{}{}
+			next[net.JoinHostPort("::1", p)] = struct{}{}
+		}
+	}
+	addrRegistryMu.Lock()
+	blockedLoopbackAddrs = next
+	addrRegistryMu.Unlock()
+}
+
+// IsBlockedLoopbackAddr reports whether hostPort matches a blocked loopback
+// control endpoint (such as Mihomo's external controller).
+func IsBlockedLoopbackAddr(hostPort string) bool {
+	h, p, norm, ok := normalizeRegistryHostPort(hostPort)
+	if !ok {
+		return false
+	}
+	addrRegistryMu.RLock()
+	defer addrRegistryMu.RUnlock()
+	return isBlockedLoopbackLocked(h, p, norm)
+}
+
 // Control returns a dialer Control hook that refuses target addresses per mode.
 //
 // Why the dial and not only the configured URL: this is where the decision is
@@ -202,6 +370,9 @@ func envBool(key string) bool {
 // follows a 30x to a host the configuration never mentioned).
 func Control(m Mode) func(network, address string, c syscall.RawConn) error {
 	return func(_, address string, _ syscall.RawConn) error {
+		if IsBlockedLoopbackAddr(address) {
+			return fmt.Errorf("safedial: refusing blocked loopback endpoint %s", address)
+		}
 		if AllowSensitive() {
 			return nil
 		}
@@ -212,6 +383,14 @@ func Control(m Mode) func(network, address string, c syscall.RawConn) error {
 		ip := net.ParseIP(host)
 		if ip == nil {
 			return fmt.Errorf("safedial: cannot resolve target address %q", host)
+		}
+		// Under ModeStrict (ARTEX_EGRESS_STRICT=1), still allow the socket dial to
+		// an explicitly registered local managed proxy (e.g. ARTEX MITM / Mihomo
+		// mixed-port) so proxied egress keeps working; GuardRequests still enforces
+		// CheckTarget on every actual HTTP destination URL. Never exempt non-loopback
+		// sensitive segments (link-local/unspecified/multicast).
+		if m == ModeStrict && !Blocked(ip, ModeSensitive) && IsManagedProxyAddr(address) {
+			return nil
 		}
 		if Blocked(ip, m) {
 			return fmt.Errorf("safedial: refusing %s target %s (set %s=1 to allow)", m, ip, AllowSensitiveEnv)
@@ -289,6 +468,9 @@ func GuardRequests(tr *http.Transport, m Mode) *http.Transport {
 	prev := tr.Proxy
 	tr.Proxy = func(r *http.Request) (*url.URL, error) {
 		if r != nil && r.URL != nil {
+			if err := checkURLBlockedLoopback(r.URL); err != nil {
+				return nil, err
+			}
 			if err := CheckTarget(r.URL.Host, m); err != nil {
 				return nil, err
 			}
@@ -301,8 +483,29 @@ func GuardRequests(tr *http.Transport, m Mode) *http.Transport {
 	return tr
 }
 
+func checkURLBlockedLoopback(u *url.URL) error {
+	if u == nil || u.Host == "" {
+		return nil
+	}
+	if IsBlockedLoopbackAddr(u.Host) {
+		return fmt.Errorf("safedial: refusing blocked loopback endpoint %s", u.Host)
+	}
+	// If the URL omitted an implicit default port (http=80, https=443), test
+	// against the scheme-qualified URL as well.
+	if _, _, err := net.SplitHostPort(u.Host); err != nil && u.Scheme != "" {
+		withScheme := u.Scheme + "://" + u.Host
+		if IsBlockedLoopbackAddr(withScheme) {
+			return fmt.Errorf("safedial: refusing blocked loopback endpoint %s", u.Host)
+		}
+	}
+	return nil
+}
+
 // CheckTarget judges the host of a request target before it is sent.
 func CheckTarget(hostport string, m Mode) error {
+	if IsBlockedLoopbackAddr(hostport) {
+		return fmt.Errorf("safedial: refusing blocked loopback endpoint %s", hostport)
+	}
 	if AllowSensitive() {
 		return nil
 	}
