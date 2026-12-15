@@ -56,9 +56,9 @@ jobs:
     name: mock providers (no key, no network)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           # Mirrors third_party/norma/go.mod (`go 1.26.3`) so CI compiles with
           # the version the module declares. cache-dependency-path is explicit
@@ -89,7 +89,7 @@ jobs:
       # Every CI run now emits its own evidence, pass or fail.
       - name: Upload vision evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: vision-e2e-mock-${{ github.run_id }}
           path: ${{ runner.temp }}/f259-*.log
@@ -107,9 +107,9 @@ jobs:
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.run_real)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: third_party/norma/go.mod
           cache: true
@@ -184,7 +184,7 @@ jobs:
 
       - name: Upload real-run evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: vision-e2e-real-${{ github.run_id }}
           path: ${{ runner.temp }}/f259-real-*.log
@@ -196,8 +196,8 @@ jobs:
     name: llm package regression
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: third_party/norma/go.mod
           cache: true
@@ -214,7 +214,7 @@ jobs:
 
       - name: Upload regression log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: llm-regression-${{ github.run_id }}
           path: ${{ runner.temp }}/f259-regression.log
