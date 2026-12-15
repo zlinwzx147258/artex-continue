@@ -152,7 +152,7 @@ func checkURL(u *url.URL) error {
 func FetchLatest(ctx context.Context, c *http.Client) (*Release, error) {
 	resp, err := doGet(ctx, c, latestURL, map[string]string{"Accept": "application/vnd.github+json"})
 	if err != nil {
-		return nil, fmt.Errorf("访问 GitHub 失败（可在系统设置里配置全局代理）: %w", err)
+		return nil, fmt.Errorf("访问 GitHub 失败（可在「系统 → 网络代理」中配置 Mihomo 或代理）: %w", err)
 	}
 	defer resp.Body.Close()
 	switch {
