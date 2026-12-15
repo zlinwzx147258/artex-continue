@@ -102,7 +102,7 @@ export default function SystemProxyPage() {
     return () => window.removeEventListener(PROXY_CHANGED_EVENT, onChanged);
   }, [loadAll]);
 
-  // 运行中时轮询顶部累计流量
+  // 运行中时轮询顶部累计流量（10s 间隔，页面不可见时跳过以减少后台开销）
   const mihomoRunning = Boolean(status?.mihomo?.running);
   React.useEffect(() => {
     if (!mihomoRunning) {
@@ -111,6 +111,7 @@ export default function SystemProxyPage() {
     }
     let alive = true;
     const poll = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
       api
         .proxyMihomoConnections()
         .then((res) => {
@@ -122,11 +123,18 @@ export default function SystemProxyPage() {
         })
         .catch(() => undefined);
     };
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        poll();
+      }
+    };
     poll();
-    const timer = globalThis.setInterval(poll, 5000);
+    const timer = globalThis.setInterval(poll, 10000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       alive = false;
       globalThis.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [mihomoRunning]);
 

@@ -46,6 +46,7 @@ type Service struct {
 	cfg            Config
 	noProxy        string
 	cmd            *exec.Cmd
+	jobCloser      io.Closer
 	waitDone       chan struct{}
 	stopping       bool
 	running        bool
@@ -433,6 +434,11 @@ func (s *Service) Start(ctx context.Context) error {
 		return fail(fmt.Errorf("spawn mihomo process: %w", err))
 	}
 
+	jobCloser, jobErr := attachChildJob(cmd.Process)
+	if jobErr != nil {
+		s.logs.Add("service", fmt.Sprintf("warning: attach child process job object failed pid=%d: %v", cmd.Process.Pid, jobErr))
+	}
+
 	waitDone := make(chan struct{})
 	var pipeWG sync.WaitGroup
 	pipeWG.Add(2)
@@ -444,6 +450,7 @@ func (s *Service) Start(ctx context.Context) error {
 
 	s.mu.Lock()
 	s.cmd = cmd
+	s.jobCloser = jobCloser
 	s.waitDone = waitDone
 	s.stopping = false
 	s.running = false
@@ -480,9 +487,11 @@ func (s *Service) Start(ctx context.Context) error {
 	if readyErr != nil {
 		s.mu.Lock()
 		s.stopping = true
+		jc := s.jobCloser
+		s.jobCloser = nil
 		s.mu.Unlock()
 
-		killProcessTree(cmd.Process)
+		terminateManagedProcess(cmd.Process, jc, waitDone)
 		select {
 		case <-waitDone:
 		case <-time.After(stopWaitTimeout):
@@ -493,19 +502,11 @@ func (s *Service) Start(ctx context.Context) error {
 		exitErrMu.Unlock()
 
 		excerpt := s.logs.RecentExcerpt("stderr", 8)
+		stdoutExcerpt := s.logs.RecentExcerpt("stdout", 8)
 		if excerpt == "" {
-			excerpt = s.logs.RecentExcerpt("stdout", 8)
+			excerpt = stdoutExcerpt
 		}
-		var errMsg string
-		if werr != nil && excerpt != "" {
-			errMsg = fmt.Sprintf("mihomo exited before becoming ready (%v): %s", werr, excerpt)
-		} else if excerpt != "" {
-			errMsg = fmt.Sprintf("%v: %s", readyErr, excerpt)
-		} else if werr != nil {
-			errMsg = fmt.Sprintf("mihomo exited before becoming ready: %v", werr)
-		} else {
-			errMsg = readyErr.Error()
-		}
+		errMsg := formatReadyError(readyErr, werr, excerpt, stdoutExcerpt, workDir)
 		return fail(errors.New(errMsg))
 	}
 
@@ -561,20 +562,23 @@ func (s *Service) Stop() error {
 	s.mu.Lock()
 	cmd := s.cmd
 	waitDone := s.waitDone
+	jc := s.jobCloser
+	s.jobCloser = nil
 	if cmd == nil {
 		s.running = false
 		s.pid = 0
 		s.stopping = false
 		s.mu.Unlock()
+		if jc != nil {
+			_ = jc.Close()
+		}
 		return nil
 	}
 	s.stopping = true
 	pid := s.pid
 	s.mu.Unlock()
 
-	if cmd.Process != nil {
-		killProcessTree(cmd.Process)
-	}
+	terminateManagedProcess(cmd.Process, jc, waitDone)
 
 	if waitDone != nil {
 		select {
@@ -586,6 +590,7 @@ func (s *Service) Stop() error {
 	s.mu.Lock()
 	if s.cmd == cmd {
 		s.cmd = nil
+		s.jobCloser = nil
 		s.waitDone = nil
 		s.running = false
 		s.pid = 0
@@ -657,10 +662,12 @@ func (s *Service) Reload(ctx context.Context) error {
 
 func (s *Service) onProcessExit(cmd *exec.Cmd, waitErr error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.cmd != cmd {
+		s.mu.Unlock()
 		return
 	}
+	jc := s.jobCloser
+	s.jobCloser = nil
 	wasStopping := s.stopping
 	wasRunning := s.running
 	pid := s.pid
@@ -681,6 +688,52 @@ func (s *Service) onProcessExit(cmd *exec.Cmd, waitErr error) {
 		}
 		s.logs.Add("service", fmt.Sprintf("mihomo pid=%d exited unexpectedly (%v)", pid, waitErr))
 	}
+	s.mu.Unlock()
+
+	if jc != nil {
+		_ = jc.Close()
+	}
+}
+
+func terminateManagedProcess(proc *os.Process, jobCloser io.Closer, waitDone <-chan struct{}) {
+	if jobCloser != nil {
+		_ = jobCloser.Close()
+	}
+	if waitDone != nil {
+		select {
+		case <-waitDone:
+			return
+		default:
+		}
+		if jobCloser != nil {
+			select {
+			case <-waitDone:
+				return
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+	}
+	if proc != nil {
+		killProcessTree(proc)
+	}
+}
+
+func formatReadyError(readyErr, waitErr error, excerpt, stdoutExcerpt, workDir string) string {
+	var errMsg string
+	if waitErr != nil && excerpt != "" {
+		errMsg = fmt.Sprintf("mihomo exited before becoming ready (%v): %s", waitErr, excerpt)
+	} else if excerpt != "" {
+		errMsg = fmt.Sprintf("%v: %s", readyErr, excerpt)
+	} else if waitErr != nil {
+		errMsg = fmt.Sprintf("mihomo exited before becoming ready: %v", waitErr)
+	} else {
+		errMsg = readyErr.Error()
+	}
+	if strings.Contains(strings.ToLower(excerpt), "can't find mmdb") ||
+		strings.Contains(strings.ToLower(stdoutExcerpt), "can't find mmdb") {
+		errMsg += "（缺少地理数据库 Country.mmdb，请确保网络可下载或手动将 Country.mmdb 放入 " + workDir + "）"
+	}
+	return errMsg
 }
 
 func (s *Service) setLastError(msg string) {
