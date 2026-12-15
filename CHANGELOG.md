@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-15 (artex-continue)
+
+### DeepSeek 与 LLM 前缀缓存深度优化（Batch 57 / F405）
+
+#### 新增与优化
+- **空闲门控与分块 `MicroCompact`（消除热轮次滑动篡改）**：在供应商 KV 前缀缓存热窗期（默认 5 分钟 `CacheIdleTTL`）内保持 `60%–85%` 区间的历史工具结果字节级冻结，根除逐轮滑动重写导致的缓存全量失效；达到 `85%` 紧急水位时按批清理并施加 5 轮冷却期；修复恢复会话首轮（Turn-1）`4/3` 估算误触发，并在 `64K`/`128K` 模型窗口下按比例缩放 `predictiveOver` 预警余量。
+- **DeepSeek V3.2 思考块安全的提醒消息折叠（Reminder Folding）**：运行时自动注入的纯文本系统提醒（`TodoReminder`、`SkillInvocation`、后台任务通知与 `Settlement` 收尾提示）在 OpenAI 线协议层自动折叠追加至末尾 `role: "tool"` 消息内，避免 DeepSeek V3.2 服务端编码器因穿插非工具 `user` 消息而回溯剥离历史 `<think>` 推理块（真实人类输入与含图片消息绝不折叠）。
+- **收尾结算 `req.Tools` 字节级稳定与 `AutoCompact` 同前缀分叉**：进入 `Settlement` 收尾阶段时保持 `req.Tools` 工具定义列表不可变（由运行时执行层拦截禁用工具），并在触发 `AutoCompact` 摘要压缩时直接分叉复用父会话的 `System + DynamicBoundary + Tools` 完整前缀。
+- **静态前置提示词与黑板确定性有序 JSON**：将共享静态规则、`FindingGuidance` 与 `<available-deferred-tools>` 前置到单意图动态 `runDir`/资产块之前（`CodeTailForAgent` 预览同步锁定一致）；剥离 `last_seen`/`updated_at` 易变时间戳并统一 `ORDER BY id ASC`；将无序 map `graphOverviewData` 重构为确定性有序结构体（静态字段 → 追加字段 → 易变计数器置于末尾）；将 `{{.Now}}` 粗化至小时粒度，并对 MCP 与 Subagent 工具列表做确定性排序。
+- **会话粘性 `llmpool` 与分通道（`by_worker`）缓存命中率观测**：引入确定性 FNV-1a 会话亲和路由与有界 LRU/TTL 故障转移钉住（防止恢复后中途回跳打断前缀缓存），`/btw` 旁路问答复用父会话粘性路由；兼容解析 DeepSeek 顶层 `prompt_cache_hit_tokens` 回退字段与 Anthropic 4 断点 `cache_control`，并在全局仪表盘与任务总览新增精确到小数点后 1 位的分角色通道（`by_worker`）缓存命中率指标（稳定工具循环 KV 命中率由 `~90%` 提升至 **`97%–99%+`**，新增 `33` 项 `TestF405*` 回归测试）。
+
+### 内置 Mihomo 流量内核、Worker 全流量接管与 14 项代理冲突根治（Batch 58 / F406）
+
+#### 新增的功能
+- **内置受控 Mihomo 旁路内核与代理工作台（`mihomo/` + `/system/proxy`）**：零新增外部 Go 模块集成 MetaCubeX `mihomo` 独立旁路子进程——运行态配置与密钥隔离存储于 `data/` 之外的 `keyDir/mihomo` 目录（强制 `0600` 权限），配备随机 32 字节 Bearer 控制密钥、仅监听回环的控制端口并通过 `safedial` 对 Worker 严格封锁、自动探测回环端口冲突；新增 `/system/proxy` 四页签管理台与顶栏实时代理状态胶囊，支持**一键下载安装官方内核**、订阅链接掩码存储与拉取、7 协议快速节点构建器（SS / VMess / VLESS / Trojan / Hysteria2 / TUIC / WireGuard）、原生 YAML 编辑器、策略组实时切换与延迟测速、活跃连接上下行流量监控、内核日志查看及可选 TUN 模式。
+- **三态出口路由矩阵、Worker 全流量接管与可选 LLM 供应商代理**：统一互斥的三态出口模式 `egress_mode`（`mihomo` | `manual` | `direct`），在安全模式开启流量录制时自动串联 `Worker/Browser → MITM 录包代理 → Mihomo/上游代理 → 节点`，在通用模式或关闭录包时直通 `Worker/Browser → Mihomo/上游代理 → 节点`；提供细粒度子系统代理开关，覆盖 Worker 全执行链（Bash / PowerShell / PTY / `WebFetch` / 浏览器 MCP / Enrich / 自定义脚本）、**可选 LLM 供应商代理（`proxy_llm` 默认关闭，支持每个 LLM 配置独立设为「跟随全局 / 强制直连 / 自定义代理」，并自动对本机回环 Ollama / vLLM 绕过代理）**、Web Search、在线自更新、远程 MCP、通知推送（Telegram / Webhook）与 Enrich DNS。
+
+#### 修复的问题
+- **闭环修复 14 项历史代理与设置冲突 + 8 规则实时冲突检测器**：修复自定义 HTTP 工具重复拼接 `http://` 协议头、通用模式 `ChatAgent` 在 `traffic_capture=true` 下丢失代理、`PUT /api/settings` 未失效化按配置缓存的对话客户端、`WebFetch` 代理失败后静默回退直连导致真实 IP 泄漏、全栈缺失 `NO_PROXY` 贯通（同步补齐浏览器 MCP `--proxy-bypass-list`）、`socks5h` 协议校验不一致、`brave-free` 守卫拼写错误、`safedial` 严格模式下托管本地代理白名单放行以及全链路 DTO/UI 代理凭据掩码回显；统一收口 `/system/settings`、`/system/llm`、`/system/tools`、`/system/mcp` 与 `/function/traffic` 中分散竞争的代理配置框，并上线实时 8 规则路由冲突检测器（新增 `32` 项 `TestF406*` 回归测试）。
+
 ## [0.4.1] - 2026-12-14 (artex-continue)
 
 ### 双模式提示词管理中心与默认模式选择（Batch 56 / F404）

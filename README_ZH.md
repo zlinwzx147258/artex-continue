@@ -5,22 +5,23 @@
 **面向 24/7 长周期自主执行的崩溃自愈双模式多智能体平台 — Go 单二进制内嵌前端 + PostgreSQL DAG + Next.js 16**
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.4.1-10b981?logo=github)](https://github.com/zlinwzx147258/artex-continue/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.4.2-10b981?logo=github)](https://github.com/zlinwzx147258/artex-continue/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Next.js](https://img.shields.io/badge/Next.js_16-React_19-black?logo=next.js)](web/package.json)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16+-336791?logo=postgresql&logoColor=white)](docker-compose.yml)
 [![Zero-Docker](https://img.shields.io/badge/原生部署-Windows_%26_Linux_免_Docker-0ea5e9)](#快速开始与部署指南)
-[![3-Layer Audit](https://img.shields.io/badge/全量三层审计-550%2F550_文件_%C2%B7_108_项修复-8b5cf6)](HARDENING-LOG.md)
+[![KV Cache & Mihomo](https://img.shields.io/badge/前缀缓存_98%25%2B-内置_Mihomo_内核-f59e0b)](#前缀缓存引擎与内置-mihomo-流量内核)
+[![3-Layer Audit](https://img.shields.io/badge/全量三层审计-550%2F550_文件_%C2%B7_108%2B14_项修复-8b5cf6)](HARDENING-LOG.md)
 
-**[English](README.md)** | **简体中文** | **[完整加固与 108 项修复档案](HARDENING-LOG.md)**
+**[English](README.md)** | **简体中文** | **[完整加固与 108+14 项修复档案](HARDENING-LOG.md)**
 
-[为什么选择 ARTEX Continue](#为什么选择-artex-continue) · [总体架构](#总体技术架构) · [双模式与提示词中心](#双模式架构与提示词管理中心) · [工程加固总览](#工程加固里程碑总览) · [快速开始](#快速开始与部署指南) · [界面预览](#界面预览) · [API 与目录](#核心-api-与仓库结构) · [渊源与协议](#项目渊源致谢与-agpl-30-协议)
+[为什么选择 ARTEX Continue](#为什么选择-artex-continue) · [总体架构](#总体技术架构) · [双模式与提示词](#双模式架构与提示词管理中心) · [前缀缓存与 Mihomo](#前缀缓存引擎与内置-mihomo-流量内核) · [工程加固](#工程加固里程碑总览) · [快速开始](#快速开始与部署指南) · [界面预览](#界面预览) · [API 与目录](#核心-api-与仓库结构) · [渊源与协议](#项目渊源致谢与-agpl-30-协议)
 
 </div>
 
 ---
 
-**ARTEX Continue（`artex-continue`）** 是在原开源项目 **ARTEX** 归档下架后发起的深度加固与双模式演进延续版——采用 **零 CGO 依赖的 Go 单二进制**（`go:embed` 内嵌 Next.js 16 / React 19 前端 + 内嵌 `norma` 多智能体运行时 + PostgreSQL 16+）。它在同一套崩溃自愈的 24/7 自主调度内核上融合了 **通用自主工作模式（`general`）** 与 **安全评估模式（`security`）**，原生支持 **Windows 免 Docker 绿色一键部署**，并在 `v0.3.15` 基线之上完成了 **56 个批次工程迭代**与覆盖全仓 **`550/550` 生产文件的三层深度审计（闭环修复 108 项高危/致命缺陷）**。
+**ARTEX Continue（`artex-continue`）** 是在原开源项目 **ARTEX** 归档下架后发起的深度加固与双模式演进延续版——采用 **零 CGO 依赖的 Go 单二进制**（`go:embed` 内嵌 Next.js 16 / React 19 前端 + 内嵌 `norma` 多智能体运行时 + PostgreSQL 16+）。它在同一套崩溃自愈的 24/7 自主调度内核上融合了 **通用自主工作模式（`general`）** 与 **安全评估模式（`security`）**，搭载 **DeepSeek / 多供应商 `97%–99%+` KV 前缀缓存引擎（`F405`）** 与 **内置 Mihomo 流量内核及可选 LLM 路由（`F406`）**，原生支持 **Windows 免 Docker 绿色一键部署**，并在 `v0.3.15` 基线之上完成了 **58 个批次工程迭代**与覆盖全仓 **`550/550` 生产文件的三层深度审计（闭环修复 108 + 14 项高危缺陷与代理冲突）**。
 
 | 全局态势仪表盘（Token 统计 · 活跃状态 · 实时活动流） | 持久化探索与规划有向无环图（Goal → Intent → Fact/Deliverable） |
 | :---: | :---: |
@@ -30,7 +31,7 @@
 
 ## 为什么选择 ARTEX Continue
 
-市面上常见的单循环 ReAct Agent 框架在运行 **15–30 分钟** 后往往撞上三大工程瓶颈：**上下文膨胀导致注意力漂移**、**单线程串行效率低且一旦崩溃前功尽弃**、以及 **运行期间沦为无法插话纠偏的黑盒**。`artex-continue` 以六大架构突破构建了真正可跨天运行的自主底座：
+市面上常见的单循环 ReAct Agent 框架在运行 **15–30 分钟** 后往往撞上工程瓶颈：**上下文膨胀与缓存抖动烧穿预算**、**单线程串行且崩溃前功尽弃**、**运行期黑盒无法插话纠偏**以及**代理与流量录制相互打架**。`artex-continue` 以七大架构突破构建了真正可跨天运行的自主底座：
 
 | 传统单循环 ReAct Agent 的典型痛点 | ARTEX Continue 的 24/7 长周期工程解法 |
 | :--- | :--- |
@@ -39,7 +40,8 @@
 | **跨天运行上下文无限膨胀打爆窗口** | **3. 冷图分层摘要压缩（Cold-Graph Digest Compaction）**：已完结历史子图在后台自动归并为高信噪比 `digest` 冷区节点（`NodesLite` 查询层提速 `~20.9×` + 标签传播社区切分）；规划者仅读「热区前沿 + 冷区摘要」，需深究细节时随时调用 `expand_digest(id)` 无损展开。 |
 | **运行期黑盒 — 无法中途微调方向或无损追问** | **4. 不停机人在环路协同与 `/btw` 旁路问答**：运行中可通过 `steer_work` **向活跃 Worker 实时下发方向纠偏（无需杀进程重跑）**、`add_hint` 注入线索、`set_goals` 追加目标唤醒已完结任务；输入 `/btw <问题>` 基于自动剥离大图字节的独立压缩快照即时问答；高危操作由 **Intercept Gate**（规则门禁 + 人工弹窗审批 + 独立计量的 **LLM 裁判**）把关。 |
 | **断电撕裂写导致会话录整文件失忆或上游 `400`** | **5. 崩溃安全 `fsync` JSONL 会话录**：每轮写入强制 `f.Sync()` 刷盘；`LoadTolerant` 自动跳过损坏行、救回 NUL 零段后的完整尾记录，并通过双向 `cleanResumed` 摘除孤立 `tool_use`/`tool_result` 及保护压缩边界，将受损会话历史丢失率从 **`55% 降至 0.03%`**。 |
-| **单一上游连接挂死或高压缩像素炸弹拖垮进程** | **6. 多供应商故障转移池、三层流式看门狗与五道防线多模态视觉**：支持任务级故障转移链（Anthropic / OpenAI Chat / OpenAI Responses / 兼容网关）、半开探针熔断器与**三层流式看门狗**（首字 `180s` / 逐 Token 原子空闲 `120s` / 可选总墙钟）；原生多模态识图内置**五道像素炸弹防线**（单图 `5 MiB / 64 MP / 16384 px`、单请求 `20 张 / 16 MiB / 256 MP`），配套 Skills、MCP（`http`/`sse`/`stdio`）、6 渠道推送与任务冷归档。 |
+| **单一连接挂死、KV 缓存抖动或像素炸弹烧穿成本与稳定性** | **6. `97%–99%+` KV 前缀缓存、会话粘性故障转移与五道防线多模态视觉**：空闲门控分块 `MicroCompact`、**DeepSeek V3.2 `<think>` 安全的提醒折叠**、静态前置有序黑板与 FNV-1a 会话粘性 `llmpool` 将稳定循环 KV 命中率推至 **`97%–99%+`**；配套半开探针熔断器、**三层流式看门狗**（首字 `180s` / 逐 Token 空闲 `120s` / 可选总墙钟）、**五道像素炸弹防线**（单图 `5 MiB / 64 MP / 16384 px`、单请求 `20 张 / 16 MiB / 256 MP`）、Skills、MCP（`http`/`sse`/`stdio`）、6 渠道推送与冷归档。 |
+| **代理输入框分散冲突、Worker 真实 IP 泄漏与 MITM 串联断链** | **7. 内置受控 Mihomo 旁路内核与三态出口接管（`/system/proxy`）**：受控 MetaCubeX `mihomo` 旁路内核（`keyDir/mihomo` `0600` 凭据隔离、一键安装内核、掩码订阅、7 协议节点构建、实时测速/连接监控/可选 TUN）统一 `mihomo \| manual \| direct` 出口——安全录包下无缝串联 `Worker → MITM → Mihomo → 节点`，通用模式直通 `Worker → Mihomo → 节点`；支持**可选三态 LLM 供应商代理**（本机回环 Ollama/vLLM 自动直连）、`WebFetch` 代理失败禁直连防泄漏及**实时 8 规则冲突检测器**。 |
 
 ---
 
@@ -48,16 +50,16 @@
 ```mermaid
 flowchart TB
   subgraph UI["前端交互层 — Next.js 16 + React 19 (go:embed 单二进制内嵌)"]
-    SW["侧栏一键模式切换器 & /setup 初始化模式选择 (通用工作 | 安全渗透)"]
+    SW["侧栏模式切换器 · /setup 初始化选择 · 顶栏实时代理状态胶囊"]
     WS["双模式工作台: 通用 8 页签 + 交付物中心 | 安全 10 页签 + 资产覆盖图 + 流量证据"]
-    PR["双模式提示词管理中心 (/system/prompts: 变量胶囊 · 只读代码尾段 · 双版本 Diff · JSON 包)"]
+    PR["双模式提示词管理中心 (/system/prompts) & Mihomo 代理工作台 (/system/proxy)"]
     HITL["人在环路主控对话 · steer_work 实时纠偏 · /btw 旁路问答 · 拦截审批卡片"]
   end
 
   subgraph SRV["服务与韧性层 — Go 单二进制 (REST /api/* + 同源 SSE)"]
     MGR["任务生命周期管理器 · 定时调度器 · 超时收尾协调器 · 冷归档引擎"]
     DBG["数据库可用性闸门与本地原子溢出重放 (dbGate + db/spool)"]
-    POOL["多供应商 LLM 故障转移池 · 半开探针熔断器 · 三层正交流式看门狗"]
+    POOL["会话粘性 LLM 故障转移池 · 98%+ 前缀缓存引擎 · 三层正交流式看门狗"]
   end
 
   subgraph ENG["24/7 事件驱动自主内核 — 内嵌 Norma 运行时"]
@@ -74,10 +76,11 @@ flowchart TB
     TX[("崩溃安全 JSONL 会话录: fsync + 容错加载 + 尾段救回")]
   end
 
-  subgraph EXT["多模态视觉、安全护栏与热插拔生态"]
+  subgraph EXT["多模态视觉、安全护栏、Mihomo 流量内核与热插拔生态"]
     VIS["原生多模态视觉 (Anthropic / OpenAI Chat / Responses + 五道像素炸弹防线)"]
     GUARD["工具级安全拦截门禁 (allow/deny 规则 + 人工审批 + 独立计量 LLM 裁判)"]
     TOOLS["全工具链: Edit / MultiEdit / Bash / WebSearch / Skills / MCP (HTTP·SSE·Stdio)"]
+    NET["受控 Mihomo 内核与三态出口路由 (Worker/MITM 串联 · 可选 LLM 代理 · Safedial)"]
   end
 
   UI -->|"REST + SSE"| SRV
@@ -89,7 +92,8 @@ flowchart TB
   WORK -->|"安全模式: insert_assets / record_finding"| ASSET
   ENG --> TX
   ENG --> POOL --> VIS
-  WORK --> GUARD --> TOOLS
+  POOL -.->|"可选 proxy_llm"| NET
+  WORK --> GUARD --> TOOLS --> NET
   SRV <--> DBG --> DAG
 ```
 
@@ -106,7 +110,7 @@ flowchart TB
 | **提示词与场景模板** | **5 套通用系统提示词 + 6 套场景模板**（软件研发 / 深度调研 / 数据分析 / 24h 持续巡检 / 根因排障 / 技术方案文档） | **100% 原样保留改造前原始网安系统提示词 + 5 套授权评估与防御审计模板**（随时 Diff、回滚与一键恢复默认） |
 | **内置领域 Skills** | `software-engineering` · `deep-research` · `data-analysis` · `long-horizon-ops` | `api-recon` · `playwright-cli` · `scopesentry`（支持按 Agent 自由组合） |
 | **成果模型与验收** | **`task_deliverables` 交付物表**（`report`/`code`/`dataset`/`analysis`/`document`/`artifact`/`milestone` × `draft`→`final`→`verified`→`archived`），自动镜像生成 `KindFact` 证据节点驱动 `prove_goal` | **全局企业资产图谱 + 探索 DAG 双图锚定**（`exploration_anchors`）、`findings` 漏洞库、不可变流量证据快照与一键独立 `retester` 复测 |
-| **网络与工具链姿态** | 解锁完整研发与检索工具链（`MultiEdit`/`Glob`/`Grep`/`WebSearch`/`WebFetch`）；**零 MITM 代理劫持**；**零 `.edu`/`.gov` 公开学术与开放数据源误拦** | Worker 流量经 **记录型 MITM 代理** 全文留痕；严格执行 Fail-Closed **AssetGate** 范围门禁（默认拦截 `.gov`/`.edu`） |
+| **网络与工具链姿态** | 解锁完整研发与检索工具链（`MultiEdit`/`Glob`/`Grep`/`WebSearch`/`WebFetch`）；**零 MITM 代理劫持 & 零 `.edu`/`.gov` 误拦**（支持直连或 `Worker → Mihomo/手动代理 → 节点`） | Worker 流量经 **记录型 MITM 代理** 全文留痕（无缝串联上游出口：`Worker → MITM → Mihomo/手动代理 → 节点`）；严格执行 Fail-Closed **AssetGate** 门禁（默认拦截 `.gov`/`.edu`） |
 | **反停滞与工作台** | `stall.ObserveGeneral`（按意图完成率与交付物/事实节奏观测，绝不因 `findings=0` 误报）；**清爽 8 页签工作台** + `GeneralMarkdown` 执行摘要报告 | `stall.Observe`（按单任务动态 `p90`/`max` 分位基线观测）；**完整 10 页签工作台** + ScopeSentry 同步 + 分级漏洞报告 |
 
 ### 双模式提示词管理中心（`/system/prompts`）与全链路默认模式选择
@@ -118,9 +122,20 @@ flowchart TB
 
 ---
 
+## 前缀缓存引擎与内置 Mihomo 流量内核
+
+- **DeepSeek 与多供应商 `97%–99%+` KV 前缀缓存架构（`F405`）**：
+  - **零热轮次滑动篡改与 `<think>` 安全的提醒折叠**：空闲门控分块 `MicroCompact` 在 5 分钟 `CacheIdleTTL` 缓存热窗内保持 `60%–85%` 历史工具结果字节冻结（达 `85%` 紧急水位时分批泄压并冷却 5 轮）；框架注入的纯文本引导（`TodoReminder`、`SkillInvocation`、任务通知与 `Settlement`）在 OpenAI 线协议层自动折叠追加至末尾 `role: "tool"` 消息内，使 **DeepSeek V3.2** 服务端绝不在循环中途回溯剥离历史 `<think>` 块（真实人类输入与图片消息永不折叠）。
+  - **字节级稳定前缀、会话粘性 `llmpool` 与 `by_worker` 分通道看板**：`Settlement` 收尾保持 `req.Tools` 不变、`AutoCompact` 分叉复用父前缀、静态规则前置 + 确定性有序 `graph_overview` 黑板 JSON（`{{.Now}}` 粗化至小时、剥离易变时间戳、确定性排序 MCP/Subagent 工具）、FNV-1a 会话亲和与故障转移钉住（`/btw` 复用父会话）、Anthropic 4 断点 `cache_control`，并在仪表盘与任务总览展示 1 位小数 `by_worker` 命中率卡片。
+- **内置 Mihomo 流量内核与全栈统一出口路由（`F406` · `/system/proxy`）**：
+  - **受控隔离的 Mihomo 旁路内核**：零新增外部 Go 模块构建 `mihomo/` 管理层（运行配置与密钥存储于 `data/` 之外的 `keyDir/mihomo` 目录并强制 `0600` 权限，配备随机 32 字节 Bearer 控制密钥、仅监听回环且通过 `safedial` 对 Worker 封锁控制端口、自动探测端口冲突），提供一键下载安装官方内核、订阅链接掩码导入、7 协议快速节点构建器、原生 YAML 编辑、策略组实时测速选路、活跃连接上下行监控、内核日志与可选 TUN 模式。
+  - **Worker 全流量接管、可选三态 LLM 代理与 8 规则实时冲突检测**：互斥三态 `egress_mode`（`mihomo` | `manual` | `direct`）按子系统开关精细接管 Worker 全执行链（Bash/PowerShell/PTY/`WebFetch`/浏览器 MCP/Enrich/自定义脚本）、Web Search、在线自更新、远程 MCP、通知推送与 Enrich DNS；支持**可选 LLM 供应商代理**（`proxy_llm` 默认关闭，每配置支持 `跟随全局 / 强制直连 / 自定义` 三态并对本机回环 Ollama/vLLM 自动直连绕过），闭环修复 **14 项历史代理冲突**并通过顶栏状态胶囊与 8 规则实时冲突检测器透明呈现。
+
+---
+
 ## 工程加固里程碑总览
 
-相比已归档的 `v0.3.15` 上游基线，`artex-continue`（`v0.4.1`）历经 **56 个完整批次的工程演进**与覆盖全仓 **`550/550`（`100.0%`）生产源码文件的本地确定性三层（单文件 / 跨模块 / 系统并发交互）代码审计**：
+相比已归档的 `v0.3.15` 上游基线，`artex-continue`（`v0.4.2`）历经 **58 个完整批次的工程演进**与覆盖全仓 **`550/550`（`100.0%`）生产源码文件的本地确定性三层（单文件 / 跨模块 / 系统并发交互）代码审计**：
 
 | 加固里程碑阶段 | 覆盖范围 | 经独立复核的工程成果与实测指标 |
 | :--- | :--- | :--- |
@@ -128,10 +143,11 @@ flowchart TB
 | **原生多模态视觉与五道防线** | Batch 11 – 20, 31 – 37 | 贯通 Anthropic / OpenAI Chat / Responses 原生识图；落地**五道像素解压炸弹防线**（`40 MiB` 超大图峰值内存分配 **`40.02 → 0.05 MiB`**）；修复工具调用后 Turn 2+ 丢图并建立 24h 视觉能力自愈 |
 | **24/7 停机自愈与崩溃防丢** | Batch 21 – 30, 46 – 53 | **三层正交 LLM 流式看门狗**消除 `706.6s` 建连黑洞（且放行 `259.8s` 健康深度长推理）；`dbGate` + 原子 `db/spool` 实测数据库停机 **`0` 丢写**；`39/39` 后台协程覆盖 panic 屏障；受损 JSONL 会话丢失率 **`55% → 0.03%`** |
 | **`R400` 全仓 100% 三层深度审计** | Batch 54（`F402+`） | 100% 审查 **`550/550`** 生产文件（后端/DB/运维 `195` + Agent/Norma `162` + Web 前端 `193`）；闭环修复 **`108` 项确认高危/致命缺陷（`14C / 93H / 1M`）+ `8` 项伴随缺陷**，核验误报 **`0`（`0%` FP）**，新增 **`24` 份 `f402_*_test.go`** |
-| **双模式平台与跨平台发行加固** | Batch 55（`F403`） | `security` 100% 零回归上线全栈 `general` 通用工作模式；补齐 `build.sh` 前端新鲜度闸门、跨平台 CRLF 与 `vision-e2e` CI 修复、Windows 免 Docker PowerShell 5.1/7+ 部署套件及 5 平台发行包 |
-| **双模式提示词治理与模式初始化** | Batch 56（`F404`） | 上线 `/system/prompts` 提示词管理中心、13 个内置角色原版默认种子保护、只读 `code_tail` 透明预览、11 套场景模板、JSON 提示词包 `dry_run` 导入导出与安装/`/setup` 默认模式选择（`19/19` Go 包 + `33/33` 静态页面全绿） |
+| **双模式平台与提示词治理** | Batch 55 – 56（`F403`–`F404`） | `security` 100% 零回归上线 `general` 通用模式、`/system/prompts` 提示词中心（13 内置角色种子保护、只读 `code_tail`、11 场景模板、JSON 包 `dry_run`）、`/setup` 模式选择与 Windows 免 Docker PowerShell 5.1/7+ 套件 |
+| **98%+ LLM 前缀缓存引擎** | Batch 57（`F405`） | 5m 空闲门控分块 `MicroCompact`、DeepSeek V3.2 `<think>` 安全提醒折叠、`Settlement` 工具锁定与 `AutoCompact` 同前缀分叉、有序黑板 JSON、FNV-1a 会话粘性 `llmpool` 与 `by_worker` 看板（命中率 **`~90% → 97%–99%+`**；新增 **`33` 项 `TestF405*`**） |
+| **内置 Mihomo 内核与代理收口** | Batch 58（`F406`） | 受控 `mihomo/` 旁路内核 + `/system/proxy` 工作台、`Worker → MITM → Mihomo` 串联、可选三态 LLM 代理、闭环修复 **14 项代理与设置冲突** + 8 规则实时冲突检测器（新增 **`32` 项 `TestF406*`**；**`20/20` Go + `22/22` `norma` 包 + `34/34` 静态路由**全绿） |
 
-👉 **[点击查看完整 56 批次编年史与 108 项缺陷修复全档案（`HARDENING-LOG.md`）→](HARDENING-LOG.md)**
+👉 **[点击查看完整 58 批次编年史与 108+14 项缺陷/冲突修复全档案（`HARDENING-LOG.md`）→](HARDENING-LOG.md)**
 
 ---
 
@@ -139,9 +155,9 @@ flowchart TB
 
 > **运行前置要求**：**PostgreSQL 16+**（Windows 原生部署支持免安装绿色版自动初始化，Docker 部署已内置）及至少一个 **LLM API Key**（可通过环境变量预设，或启动后在 Web UI「系统 → LLM」可视化配置）。
 
-### 方式一：下载预编译单二进制包（最快上手 — `v0.4.1`）
+### 方式一：下载预编译单二进制包（最快上手 — `v0.4.2`）
 
-直接前往 **[GitHub Releases（`v0.4.1`）](https://github.com/zlinwzx147258/artex-continue/releases/latest)** 下载对应平台的零依赖单二进制发行包（已内嵌完整前端静态资源，无需安装 Go 或 Node.js）：支持 **`linux/amd64`**、**`linux/arm64`**、**`darwin/amd64`**、**`darwin/arm64`** 与 **`windows/amd64`**（附 `SHA256SUMS` 校验文件）。  
+直接前往 **[GitHub Releases（`v0.4.2`）](https://github.com/zlinwzx147258/artex-continue/releases/latest)** 下载对应平台的零依赖单二进制发行包（已内嵌完整前端静态资源，无需安装 Go 或 Node.js）：支持 **`linux/amd64`**、**`linux/arm64`**、**`darwin/amd64`**、**`darwin/arm64`** 与 **`windows/amd64`**（附 `SHA256SUMS` 校验文件）。  
 *（注：Windows 发行包 `.zip` 已完整内置 `artex.exe`、`start.bat`、`stop.bat` 与 `scripts\windows\*.ps1` 免 Docker 套件，配合下方绿色版 PostgreSQL 执行 `.\scripts\windows\install-win.ps1 -SkipBuild` 即可秒级初始化！）*
 
 ### 方式二：Windows 原生免 Docker 一键部署（Windows 用户强烈推荐）
@@ -200,7 +216,7 @@ docker compose up -d --build
 # （亦发布有多架构预构建镜像：ghcr.io/zlinwzx147258/artex-continue:latest；独立 /app/keys 目录卷彻底根除 jwt.key EISDIR）
 ```
 
-> **零后端纯浏览器 Mock 交互预览**：暂未配置数据库或 API Key 但想直接体验全部 33 个页面交互？执行 `cd web && npm ci && NEXT_PUBLIC_MOCK=1 npm run dev` 即可在浏览器中零依赖预览完整双模式界面。
+> **零后端纯浏览器 Mock 交互预览**：暂未配置数据库或 API Key 但想直接体验全部 34 个页面交互？执行 `cd web && npm ci && NEXT_PUBLIC_MOCK=1 npm run dev` 即可在浏览器中零依赖预览完整双模式界面。
 >
 > **常用环境变量与反代提示**：`ARTEX_PG_DSN`（最高优先级数据库连接串）· `ARTEX_DEFAULT_MODE`（`general` | `security`，优先级：数据库设置 > 环境变量 > `config.json` `default_task_mode` > 默认 `security`）· `ARTEX_PG_AUTO_CREATE=1`（首次自动建库）· `ARTEX_KEY_DIR`（独立密钥目录）。使用 Nginx 反代 HTTPS 时请设置 `proxy_buffering off; proxy_cache off; proxy_read_timeout 3600s;` 以保障同源 SSE 实时流推送。
 
@@ -248,20 +264,22 @@ docker compose up -d --build
 | **双模式任务与里程碑** | `GET / POST /api/tasks` · `POST /api/tasks/{id}/{goals,constraints}` | 按任务指定 `mode: "general" \| "security"` 与 `llm_profile_ids` 故障转移链，在线追加目标与 `allow`/`deny` 约束 |
 | **通用结构化交付物** | `GET / POST /api/tasks/{id}/deliverables` · `GET /api/deliverables` | 按任务或全局过滤管理 7 类交付物（`kind` / `status` / `q` / `include_content`），防符号链接穿越校验 `artifact_path` |
 | **双模式提示词治理** | `GET /api/prompts/{overview,export}` · `POST /api/prompts/import` · `POST /api/agents/{key}/prompt/{preview,rollback,reset}` · `/api/prompt-templates` | 变量实时渲染预览 + 只读 `code_tail`、历史版本无损回滚、一键恢复原版默认、11 套场景模板与 JSON 提示词包 `dry_run` 导入 |
+| **Mihomo 与出口路由** | `GET /api/proxy/status` · `GET / PUT /api/proxy/config` · `/api/proxy/mihomo/{install,start,proxies,yaml,subscription/fetch,nodes/compile,connections,logs}` | 三态 `egress_mode`（`mihomo` \| `manual` \| `direct`）、官方内核一键装停、掩码订阅、可选 LLM 路由与 8 规则实时冲突诊断 |
 | **工作区文件与冷归档** | `/api/workspace/{list,read,write,upload}` · `/api/task-archives/{id}/restore` | `wsRealPath` 防重解析点穿越的工作区在线读写，以及跨实例任务冷归档打包与一键无损恢复 |
 
 ```text
 artex-continue/
 ├── cmd/artex/           # 单二进制入口（端口预绑定防双跑、退出码 74/75 守护协议、优雅排空停机）
-├── agent/               # 双模式编排（general_* 与原版安全角色默认种子、code_tail 导出、交付物/双图工具、冷图压缩）
-├── server/              # REST/SSE 服务、Engine 调度循环、/system/prompts 治理接口、受限工作区与冷归档
-├── db/                  # 零 AEL 幂等 schema.sql、探索 DAG、task_deliverables、prompt_templates、AssetGate、db/spool
-├── llmpool/ & llmrec/   # 多供应商半开探针熔断故障转移池 + UTF-8 安全截断的原始 LLM 录制器
+├── agent/               # 双模式编排（general_* 与原版安全角色种子、静态前置提示词、确定性有序 DAG 黑板、冷图压缩）
+├── server/              # REST/SSE 服务、Engine 调度循环、/system/prompts 与 /system/proxy 接口、受限工作区与冷归档
+├── mihomo/              # 受控 MetaCubeX Mihomo 旁路内核（0600 keyDir 凭据隔离、一键安装器、YAML/节点构建器、控制客户端）
+├── db/                  # 零 AEL 幂等 schema.sql、探索 DAG、task_deliverables、prompt_templates、by_worker 缓存统计、spool
+├── llmpool/ & llmrec/   # FNV-1a 会话粘性半开探针熔断池 + UTF-8 安全截断的原始 LLM 录制器
 ├── guard/ & intercept/  # 工具调用前安全拦截规则引擎、人工弹窗审批与独立计量模型兜底裁判
 ├── skills/              # 热加载领域技能（software-engineering / deep-research / data-analysis / long-horizon-ops / ...）
 ├── scripts/windows/     # Windows 原生免 Docker 部署三件套（install-win.ps1 / start-win.ps1 / stop-win.ps1）
-├── third_party/norma/   # 内嵌加固版 norma 运行时（harness / tool / 多模态 LLM 适配器 / fsync transcript / safedial）
-└── web/                 # Next.js 16 + React 19 + Tailwind CSS 4 + shadcn/ui 静态导出前端工程
+├── third_party/norma/   # 内嵌加固版 norma 运行时（空闲门控压缩 / <think> 安全提醒折叠 / 多模态视觉 / fsync / safedial）
+└── web/                 # Next.js 16 + React 19 + Tailwind CSS 4 + shadcn/ui 静态导出前端工程（34 个静态路由）
 ```
 
 ### 贡献指南（Contributing）
