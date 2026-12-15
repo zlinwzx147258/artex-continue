@@ -4,27 +4,28 @@
 
 **[English README](README.md) · [简体中文 README](README_ZH.md) · [CHANGELOG.md](CHANGELOG.md)**
 
-`v0.3.15` Archived Baseline → **`58` Engineering Batches** → **`550 / 550` (`100.0%`) 3-Layer Code Audit** → **`108 + 14` Verified Defect & Conflict Fixes (`0` FP)** → **`v0.4.2`**
+`v0.3.15` Archived Baseline → **`61` Engineering Batches** → **`550 / 550` (`100.0%`) 3-Layer Code Audit** → **`108 + 14` Verified Defect & Conflict Fixes (`0` FP)** → **`v0.4.3`**
 
 </div>
 
 ---
 
 > **Executive Overview (English)**  
-> Starting from the archived upstream `v0.3.15` snapshot, **ARTEX Continue (`artex-continue`)** completed **58 engineering batches** culminating in `v0.4.2`:
+> Starting from the archived upstream `v0.3.15` snapshot, **ARTEX Continue (`artex-continue`)** completed **61 engineering batches** culminating in `v0.4.3`:
 > - **Baseline & Runtime Hardening (Batches 1–53)**: Eliminated **8 baseline Critical vulnerabilities (`C-1`–`C-8`)**, delivered **`T1–T6` performance engineering** (`21 → 0` startup `AccessExclusiveLock` relations, `115×–575×` batched asset upserts, `18.9×–59.5×` log-redaction pre-gating, `20 → 1 alloc/op` intercept matching), built **5-layer Multimodal Vision decompression-bomb defense** (`5 MiB / 64 MP / 16,384 px / 20 images / 16 MiB / 256 MP`), added a **3-layer orthogonal LLM streaming watchdog** (`180s` first-byte / `120s` per-token idle / optional wall-clock), hardened PostgreSQL outage survival (`dbGate` + atomic `db/spool` disk replay with `0` dropped writes), and reduced corrupted JSONL transcript history loss from **`55% → 0.03%`** via `fsync`, tolerant loading, bidirectional `cleanResumed`, and tail salvage.
 > - **100% 3-Layer Production Code Audit (`R400` / Batch 54)**: Deterministic `L1` (single-file) / `L2` (cross-module contract) / `L3` (system concurrency & I/O boundary) audit across **`550 / 550` (`100.0%`) production source files** (`195` Backend/DB/Ops + `162` Agent/Norma + `193` Web UI). Out of `307` raw findings, `124` high-priority items underwent two independent line-by-line cross-verifications: **`108` confirmed & fixed (`14 Critical / 93 High / 1 Tracked Medium`)**, **`16` transparently downgraded/deferred** (`5` of which were also closed alongside), **`0` false positives (`0%` FP)**, plus **`8` companion fixes** and **`24` dedicated `f402_*_test.go` regression suites**.
 > - **Dual-Mode Platform & Prompt Governance (Batches 55–56 / `v0.4.0`–`v0.4.1`)**: Delivered the zero-regression **`general` + `security` Dual-Mode Architecture** (`F403`), cross-platform CI & Zero-Docker Native Windows packaging, and the **Dual-Mode Prompt Management Center (`/system/prompts`)** + install-time / first-run `/setup` default mode selection (`F404`).
 > - **98%+ LLM Prefix-Cache Engine & Managed Mihomo Traffic Kernel (Batches 57–58 / `v0.4.2`)**: Raised steady-state DeepSeek V3.2 / OpenAI / Anthropic KV prefix-cache hit rates from `~90%` to **`97%–99%+`** (`F405`: idle-gated chunked `MicroCompact`, DeepSeek `<think>`-safe reminder folding, byte-stable `Settlement` tools & forked-prefix `AutoCompact`, static-first prompts & ordered blackboard JSON, FNV-1a session-sticky `llmpool` & `by_worker` cache telemetry; **`33` `TestF405*` tests**) and integrated a **Managed Mihomo Sidecar & Unified Egress Kernel** (`F406`: zero-new-dependency `mihomo/` package + `/system/proxy` 4-tab console, full Worker traffic takeover chaining cleanly behind `go-mitmproxy`, opt-in 3-state LLM provider proxy routing with automatic loopback bypass, **14 pre-existing proxy/settings conflict fixes** + live 8-rule conflict detector; **`32` `TestF406*` tests**; **`20/20` root Go** + **`22/22` embedded `norma`** packages + **`34/34` static web routes** green).
+> - **Responses Prefix-Cache Hardening, Async MITM & Mihomo Lifecycle Polish (Batches 59–61 / `v0.4.3`)**: Fixed `http_request` template/dynamic-param handling & Windows explicit-direct `NO_PROXY=*` (`F407`), moved MITM SQLite traffic recording to a bounded async pipeline so multi-GB FTS5 `reclaim()` never stalls `127.0.0.1:8788` (`F407b`), bound managed `mihomo.exe` to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with 60fps collapsible optimistic `ProxiesTab` (`F408`), and completed high-concurrency `openai-responses` prefix-cache optimization (`F409`: `prompt_cache_key` sticky shard routing with automatic 400/422 fallback, Responses `IsHarnessInjected` folding, `MaxIdleConnsPerHost=128` keep-alive pool scaling, shared static Worker `SystemPrompt` + `Compaction.PinnedContext`, and append-only `graph_overview` ordering).
 
 > **档案导读（中文）**  
-> 本档案完整收录 `artex-continue` 自上游 `v0.3.15` 归档基线演进至 `v0.4.2` 的**全部 58 个工程批次编年史**、**初始基线 8 项致命漏洞（`C-1`–`C-8`）**、**`T1–T6` 六大类性能专项**、**原生多模态五道防线与三层流式看门狗**、**R400 全仓 `550/550` 三层代码审计确认的全部 `108` 项缺陷（及 `8` 项伴随修复与 `24` 份 `f402_*_test.go` 回归测试）**、**`F405` 前缀缓存架构与 `F406` 内置 Mihomo 流量内核（闭环根治 `14` 项历史代理与设置冲突，累计 `108+14` 项经核验缺陷/冲突修复）**、**`16` 项降级/延后项透明披露**以及**十大防回归工程铁律**，零省略、可逐条溯源至源码文件。返回项目主页请见 **[English README](README.md)** 或 **[简体中文 README](README_ZH.md)**。
+> 本档案完整收录 `artex-continue` 自上游 `v0.3.15` 归档基线演进至 `v0.4.3` 的**全部 61 个工程批次编年史**、**初始基线 8 项致命漏洞（`C-1`–`C-8`）**、**`T1–T6` 六大类性能专项**、**原生多模态五道防线与三层流式看门狗**、**R400 全仓 `550/550` 三层代码审计确认的全部 `108` 项缺陷（及 `8` 项伴随修复与 `24` 份 `f402_*_test.go` 回归测试）**、**`F405`–`F409` 前缀缓存深化架构、内置 Mihomo 流量内核与高并发稳定性加固（闭环根治 `14` 项历史代理与设置冲突，累计 `108+14` 项经核验缺陷/冲突修复）**、**`16` 项降级/延后项透明披露**以及**十大防回归工程铁律**，零省略、可逐条溯源至源码文件。返回项目主页请见 **[English README](README.md)** 或 **[简体中文 README](README_ZH.md)**。
 
 ---
 
 ## 1. Milestone Evolution & 3-Layer Audit Summary / 里程碑演进与全量三层审计总览
 
-### 1.1 Evolution Milestones (`v0.3.15` Baseline → `v0.4.2` Dual-Mode Platform)
+### 1.1 Evolution Milestones (`v0.3.15` Baseline → `v0.4.3` Dual-Mode Platform)
 
 | 演进阶段 | 覆盖范围 | 核心交付与质量里程碑 | 独立核验结果 |
 | :--- | :--- | :--- | :--- |
@@ -37,6 +38,7 @@
 | **双模式提示词管理与默认模式选择** | Batch 56（`F404`） | 全新 `/system/prompts` 双模式提示词管理中心（5 通用 + 8 原版安全角色、100% 原版网安默认词保护与回滚/恢复、只读代码尾段透明预览、双版本 Diff、收尾与裁判词专页、11 套内置场景模板库、JSON 提示词包导出与 `dry_run` 导入）+ 全安装链路与首次 `/setup` 默认模式选择 | `19/19` 根 Go 包（含 `TestF404*` / `TestF132*` 24 触发器）+ `33/33` 静态页面导出 + 单二进制 `embedui` 冒烟 + PS 5.1 AST / `bash -n` 全绿 |
 | **DeepSeek 与 LLM 前缀缓存深度优化** | Batch 57（`F405`） | 空闲门控与分块 `MicroCompact`（5m `CacheIdleTTL` 冻结 `60%–85%` 历史工具结果 + `85%` 分块泄压）、DeepSeek V3.2 思考块安全提醒折叠、`Settlement` 工具列表字节锁定与 `AutoCompact` 同前缀分叉、静态前置提示词与有序黑板 JSON、FNV-1a 会话粘性 `llmpool` 及 `by_worker` 分通道缓存命中率看板（KV 命中率 **`~90% → 97%–99%+`**） | 新增 **`33` 项 `TestF405*`** 回归测试；DeepSeek / OpenAI / Anthropic 三协议前缀字节稳定性与单调缓存指标全绿 |
 | **内置 Mihomo 流量内核与 14 项代理冲突根治** | Batch 58（`F406`） | 零新增外部 Go 模块集成 `mihomo/` 受控旁路内核与 `/system/proxy` 四页签工作台（`keyDir/mihomo` `0600` 凭据隔离、32B Bearer 控制密钥、`safedial` 控制端口封锁、一键装内核、订阅掩码导入、7 协议节点构建、YAML、测速选路、连接日志与可选 TUN）；统一 `mihomo \| manual \| direct` 三态出口矩阵（兼容 `Worker → MITM → Mihomo → 节点` 串联）、Worker 全流量接管与可选三态 LLM 代理（回环自动直连）；根治 **14 项历史代理冲突**并内置 8 规则实时冲突检测器 | 新增 **`32` 项 `TestF406*`** 回归测试；**`20/20` 根 Go 包** + **`22/22` 内嵌 `norma` 包** + **`34/34` 静态前端路由** + `embedui` 单二进制构建全绿 |
+| **Responses 缓存深化、异步 MITM 与 Mihomo 进程/UI 加固** | Batch 59 – Batch 61（`F407`–`F409`） | 修复 `http_request` 模板与动态参数 + Windows 直连 `NO_PROXY=*`（`F407`）；MITM SQLite 流量录制改有界异步队列防止多 GB FTS5 `reclaim()` 阻塞代理（`F407b`）；Windows Job Object 强绑定防孤儿 `mihomo.exe` + 60fps 折叠乐观更新 `ProxiesTab`（`F408`）；`openai-responses` 提醒折叠 + 官方 `prompt_cache_key` 粘性路由（400/422 透明回退）+ `MaxIdleConnsPerHost=128` 扩容 + Worker 静态系统提示词跨意图共享与 `Compaction.PinnedContext` + 黑板尾部追加排序（`F409`） | 新增 `TestF407*` / `TestF408*` / `TestF409*` 回归测试套件；Windows/Linux/macOS 跨平台构建、`vision-e2e` CI 与线上实测新 Worker 首轮共享前缀提升 **8.8×–16×** 全绿 |
 
 ### 1.2 R400 (Batch 54) Full-Repo 3-Layer Code Audit Matrix / 全仓三层代码审计覆盖率矩阵
 
@@ -66,13 +68,13 @@
 
 ## 3. Complete Bug-Fix & Batch Archives / 全量历史缺陷与修复档案（点击展开完整明细）
 
-为保持项目主页清爽易读，同时提供**零省略、可逐条溯源到源码文件**的工程透明度，以下 7 个折叠档案完整收录了自 `v0.3.15` 基线以来的**全部 58 个演进批次**、**初始 8 项致命漏洞与 T1–T6 性能治理**、**R400 三层代码审计确认的全部 108 项高危/严重缺陷（及 8 项伴随修复与 24 份回归测试套件）**、**F405 前缀缓存架构与 F406 内置 Mihomo 内核（及 14 项代理冲突根治）**，以及 **16 项降级/延后项的透明披露与十大防回归工程铁律**：
+为保持项目主页清爽易读，同时提供**零省略、可逐条溯源到源码文件**的工程透明度，以下 7 个折叠档案完整收录了自 `v0.3.15` 基线以来的**全部 61 个演进批次**、**初始 8 项致命漏洞与 T1–T6 性能治理**、**R400 三层代码审计确认的全部 108 项高危/严重缺陷（及 8 项伴随修复与 24 份回归测试套件）**、**F405–F409 前缀缓存深化、内置 Mihomo 内核（及 14 项代理冲突根治）与高并发稳定性加固**，以及 **16 项降级/延后项的透明披露与十大防回归工程铁律**：
 
-<details><summary>📜 展开查看：58 批次完整演进与修复编年史（Batch 1 – Batch 58）</summary>
+<details><summary>📜 展开查看：61 批次完整演进与修复编年史（Batch 1 – Batch 61）</summary>
 
-> 完整覆盖自上游 `v0.3.15` 归档基线以来的 **全部 58 个工程批次**（无任何批次跳号或省略），包含 Batch 55 双模式四切片交付、`v0.4.0` 发行加固、Batch 56 双模式提示词管理中心、Batch 57 DeepSeek/LLM 前缀缓存深度优化以及 Batch 58 Mihomo 流量内核与 14 项代理冲突根治明细。
+> 完整覆盖自上游 `v0.3.15` 归档基线以来的 **全部 61 个工程批次**（无任何批次跳号或省略），包含 Batch 55 双模式四切片交付、`v0.4.0` 发行加固、Batch 56 双模式提示词管理中心、Batch 57 DeepSeek/LLM 前缀缓存深度优化、Batch 58 Mihomo 流量内核与 14 项代理冲突根治，以及 Batch 59–61 异步 MITM 录制、Windows Job Object 进程托管与 Responses 高并发前缀缓存深化明细。
 
-#### 1.1 Batch 1 – Batch 58 逐批演进与修复总表
+#### 1.1 Batch 1 – Batch 61 逐批演进与修复总表
 
 | 批次 | 涉及模块 / 领域 | 核心问题与根因 | 具体修复与验证 |
 | :--- | :--- | :--- | :--- |
@@ -134,6 +136,9 @@
 | **Batch 56** | **双模式提示词管理中心（`/system/prompts`）与安装/初始化默认模式选择（`F404`）** | 双模式系统提示词、收尾词、安全裁判词与常用场景模板缺乏统一按模式分层治理工作台，运行时代码追加尾段不可见，且安装期与首次 `/setup` 缺少直观的默认工作模式预设与选择入口 | 新增 F131/F132 无锁幂等 `prompt_templates` 表（幂等预置 6 套 `general` + 5 套 `security` 场景模板）、`agent/prompt_mgmt.go`（13 个预置角色默认种子 100% 原样保留 + `CodeTailForAgent` 只读尾段透明导出）、`server/prompt_mgmt.go` 12 条提示词治理与 JSON 提示词包导出/`dry_run` 导入 API、前端 `/system/prompts` 三页签工作台（变量光标插入、实时预览、任意双版本 Unified/分栏 Diff、版本回滚、一键应用到任务/对话）；打通 `install-win.ps1 -DefaultMode`、`install.sh`、`ARTEX_DEFAULT_MODE`、`config.json` 与 `/setup` 双卡片默认模式选择；`19/19` Go 包 + `33/33` 静态路由全绿 |
 | **Batch 57** | **DeepSeek & LLM 前缀缓存五维深度优化（`F405`）** | 热轮次 `MicroCompact` 滑动改写历史工具输出、运行时注入纯文本 `user` 提醒触发 DeepSeek V3.2 服务端回溯剥离 `<think>` 块、`Settlement`/`AutoCompact` 改变工具列表前缀、提示词动态块与无序黑板 JSON/分钟级时间戳污染头部，以及多配置池非粘性轮询与回跳导致 KV 缓存命中率停留在 `~90%` | 落地 5m `CacheIdleTTL` 空闲门控 + `85%` 分块泄压 `MicroCompact`（修复恢复首轮 `4/3` 误触发并按 64K/128K 缩放 `predictiveOver`）；OpenAI 线协议将纯文本系统提醒折叠至末尾 `role:"tool"` 消息保住 `<think>` 前缀；`Settlement` 锁定 `req.Tools` 不变 + `AutoCompact` 分叉复用父前缀；提示词静态块前置（`CodeTailForAgent` 同步）、剥离易变时间戳、`graphOverviewData` 改有序结构体、`{{.Now}}` 粗化至小时并确定性排序 MCP/Subagent 工具；`llmpool` 落地 FNV-1a 会话亲和与 LRU/TTL 故障转移钉住（`/btw` 复用父会话）、DeepSeek 顶层缓存字段回退、Anthropic 4 断点 `cache_control` 与 `by_worker` 1 位小数命中率看板（KV 命中率达 **`97%–99%+`**，新增 **`33` 项 `TestF405*`**） |
 | **Batch 58** | **内置 Mihomo 流量内核、Worker 全流量接管与 14 项代理冲突根治（`F406`）** | 缺乏开箱即用的多协议节点/订阅旁路内核管理；安全 MITM 录包代理与外部出口代理串联易冲突；自定义 HTTP 工具双写 `http://`、`ChatAgent` 丢代理、`WebFetch` 失败静默直连泄漏 IP、全栈缺 `NO_PROXY` 等 **14 项历史代理与设置冲突**分散在 5 个配置页 | 零新增外部 Go 模块构建 `mihomo/` 受控旁路子系统与 `/system/proxy` 四页签工作台 + 顶栏状态胶囊（`keyDir/mihomo` `0600` 凭据隔离、随机 32B Bearer 密钥、回环控制端口经 `safedial` 对 Worker 封锁、端口冲突探测、一键官方内核安装、掩码订阅导入、7 协议节点构建、YAML 编辑、策略组测速选路、活跃连接与日志、可选 TUN）；统一 `mihomo \| manual \| direct` 三态出口（无缝支持 `Worker/Browser → MITM → Mihomo → 节点` 串联）、Worker 全流量接管与**可选三态 LLM 供应商代理**（`proxy_llm` 默认关闭，支持跟随全局/强制直连/自定义 + 回环 Ollama/vLLM 自动绕过）；闭环修复全部 **14 项代理冲突**并内置 8 规则实时冲突检测器（新增 **`32` 项 `TestF406*`**；**`20/20` Go 包 + `22/22` `norma` 包 + `34/34` 静态路由**全绿） |
+| **Batch 59** | **`http_request` 工具修复 + 异步 MITM 流量录制流水线（`F407` / `F407b`）** | `server/customtool.go` 未渲染 `method`/`proxy` 模板、发送空 header 且忽略动态参数；Windows 显式直连被注册表系统代理回退劫持；多 GB `traffic/index.sqlite` 执行 FTS5 `reclaim()` 持 `wmu` 锁时同步 `sink.Response()` 阻塞导致 `127.0.0.1:8788` 代理挂死 | 修复 `renderHTTPTemplate` 全字段渲染、跳过空 header、支持动态 `headers`/`timeout_ms`/`use_recording_proxy` 并于 Windows 显式直连注入 `NO_PROXY=*`；`traffic/traffic.go` 改为深拷贝快照入有界异步队列 `recCh(1024)` 后台写库，消除 `reclaim()` 阻塞代理（新增 `TestF407*` 8 项回归全绿） |
+| **Batch 60** | **Windows Job Object 防孤儿 `mihomo.exe` 与 60fps 折叠式 `ProxiesTab`（`F408`）** | `artex.exe` 被强杀后托管 `mihomo.exe` 遗留为孤儿进程占死端口；首次缺 `Country.mmdb` 报错缺少可操作指引；大量代理节点一次全量展开导致前端操作高延迟与点击卡顿 | 纯标准库 `mihomo/proc_windows.go` 绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（编译期校验 64/32 位对齐）+ `stop-artex.ps1` 路径前缀兜底清理 + `Country.mmdb` 启动提示；`proxies-tab.tsx` 改为默认仅展主分组、支持搜索自动展开与乐观节点切换，顶栏轮询降频至 `10s` 且隐藏标签页自动暂停（新增 `TestF408*` 全绿） |
+| **Batch 61** | **`openai-responses` 高并发前缀缓存深化与 Worker 静态前缀共享（`F409`）** | `openai_responses.go` 遗漏 `F405` 中段 `IsHarnessInjected` 折叠且未发送 `prompt_cache_key`；Go `http.DefaultTransport` 默认 `MaxIdleConnsPerHost=2` 在高并发 Worker 下频繁重建 TCP 致四层副本漂移；Worker 将每意图字段放在 `instructions` 末尾导致新 Worker 在 `1,280` token 处分叉丢失 `~20K` 共享工具/态势缓存；黑板高频 `facts` 排在慢变 `findings` 之前且倒序前插 | 新增 `prompt_cache_key.go` 会话粘性分片路由（带进程级 400/422 透明剥离回退）、补齐 Responses 中段折叠与 `prompt_cache_hit_tokens` 回退；HTTP 连接池扩至 `256/128/90s`；Worker `perIntentTail` 迁至首条用户消息尾部并由 `compaction.Config.PinnedContext` 在压缩后逐字保真；黑板概览改为慢变前置与 `id ASC` 尾部追加（新增 `TestF409*` 回归全绿，线上实测跨意图首轮共享命中提升 **8.8×–16×**） |
 
 #### 1.2 Batch 55（`F403`）双模式架构四切片交付摘要
 
@@ -425,7 +430,7 @@ Batch 54 为上述全部后端、数据库、服务组件、Agent 与内嵌 `nor
 | 15 | **`W-17`** | `web/src/app/(main)/tasks/page.tsx` | 删除/置顶弹窗失败在弹出错误 Toast 后二次 rethrow 产生控制台未捕获拒绝（不影响业务状态与数据） | **降级为 Medium 并已在 Batch 54 完整修复**：已在三处弹窗回调安全收敛已提示异常 |
 | 16 | **`W-26`** | `web/src/app/(main)/function/traffic/page.tsx` | 按筛选条件或多选删除流量失败时未弹错误 Toast 且缺按钮防重入（不影响证据库完整性） | **降级为 Medium 并已在 Batch 54 完整修复**：已补齐全部删除模式的错误 Toast、防重入锁与弹窗锁定 |
 
-#### 7.2 工程防回归十大铁律（经 58 批次演进与 R400 审计固化）
+#### 7.2 工程防回归十大铁律（经 61 批次演进与 R400 审计固化）
 
 1. **绝不“修掉”有意设计的安全护栏（F268 铁律）**：任何看似严格或受限的分支（例如单成员任务 LLM 配置链仅在 `activeID == nil` 时才允许从全局健康池只读借用）在修改前必须核查既有 `f*_test.go` 回归测试与设计契约，严禁将安全隔离防线误判为缺陷拆除。
 2. **启动期 DDL 零表级独占锁原则（F131 / F132 铁律）**：`db/schema.sql` 中的所有 `ALTER TABLE`、`CREATE TRIGGER`、`ADD CONSTRAINT` 与 `SET DEFAULT` 必须包裹系统目录存在性/差异性守卫，确保服务重启与平滑升级对在线业务保持 **`0` 个不必要 `AccessExclusiveLock`**。

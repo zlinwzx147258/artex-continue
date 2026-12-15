@@ -5,7 +5,7 @@
 **面向 24/7 长周期自主执行的崩溃自愈双模式多智能体平台 — Go 单二进制内嵌前端 + PostgreSQL DAG + Next.js 16**
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.4.2-10b981?logo=github)](https://github.com/zlinwzx147258/artex-continue/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.4.3-10b981?logo=github)](https://github.com/zlinwzx147258/artex-continue/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Next.js](https://img.shields.io/badge/Next.js_16-React_19-black?logo=next.js)](web/package.json)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16+-336791?logo=postgresql&logoColor=white)](docker-compose.yml)
@@ -21,7 +21,7 @@
 
 ---
 
-**ARTEX Continue（`artex-continue`）** 是在原开源项目 **ARTEX** 归档下架后发起的深度加固与双模式演进延续版——采用 **零 CGO 依赖的 Go 单二进制**（`go:embed` 内嵌 Next.js 16 / React 19 前端 + 内嵌 `norma` 多智能体运行时 + PostgreSQL 16+）。它在同一套崩溃自愈的 24/7 自主调度内核上融合了 **通用自主工作模式（`general`）** 与 **安全评估模式（`security`）**，搭载 **DeepSeek / 多供应商 `97%–99%+` KV 前缀缓存引擎（`F405`）** 与 **内置 Mihomo 流量内核及可选 LLM 路由（`F406`）**，原生支持 **Windows 免 Docker 绿色一键部署**，并在 `v0.3.15` 基线之上完成了 **58 个批次工程迭代**与覆盖全仓 **`550/550` 生产文件的三层深度审计（闭环修复 108 + 14 项高危缺陷与代理冲突）**。
+**ARTEX Continue（`artex-continue`）** 是在原开源项目 **ARTEX** 归档下架后发起的深度加固与双模式演进延续版——采用 **零 CGO 依赖的 Go 单二进制**（`go:embed` 内嵌 Next.js 16 / React 19 前端 + 内嵌 `norma` 多智能体运行时 + PostgreSQL 16+）。它在同一套崩溃自愈的 24/7 自主调度内核上融合了 **通用自主工作模式（`general`）** 与 **安全评估模式（`security`）**，搭载 **DeepSeek / 多供应商 `97%–99%+` KV 前缀缓存引擎（`F405` + `F409`）** 与 **内置 Mihomo 流量内核及可选 LLM 路由（`F406`–`F408`）**，原生支持 **Windows 免 Docker 绿色一键部署**，并在 `v0.3.15` 基线之上完成了 **61 个批次工程迭代**与覆盖全仓 **`550/550` 生产文件的三层深度审计（闭环修复 108 + 14 项高危缺陷与代理冲突）**。
 
 | 全局态势仪表盘（Token 统计 · 活跃状态 · 实时活动流） | 持久化探索与规划有向无环图（Goal → Intent → Fact/Deliverable） |
 | :---: | :---: |
@@ -135,7 +135,7 @@ flowchart TB
 
 ## 工程加固里程碑总览
 
-相比已归档的 `v0.3.15` 上游基线，`artex-continue`（`v0.4.2`）历经 **58 个完整批次的工程演进**与覆盖全仓 **`550/550`（`100.0%`）生产源码文件的本地确定性三层（单文件 / 跨模块 / 系统并发交互）代码审计**：
+相比已归档的 `v0.3.15` 上游基线，`artex-continue`（`v0.4.3`）历经 **61 个完整批次的工程演进**与覆盖全仓 **`550/550`（`100.0%`）生产源码文件的本地确定性三层（单文件 / 跨模块 / 系统并发交互）代码审计**：
 
 | 加固里程碑阶段 | 覆盖范围 | 经独立复核的工程成果与实测指标 |
 | :--- | :--- | :--- |
@@ -146,8 +146,9 @@ flowchart TB
 | **双模式平台与提示词治理** | Batch 55 – 56（`F403`–`F404`） | `security` 100% 零回归上线 `general` 通用模式、`/system/prompts` 提示词中心（13 内置角色种子保护、只读 `code_tail`、11 场景模板、JSON 包 `dry_run`）、`/setup` 模式选择与 Windows 免 Docker PowerShell 5.1/7+ 套件 |
 | **98%+ LLM 前缀缓存引擎** | Batch 57（`F405`） | 5m 空闲门控分块 `MicroCompact`、DeepSeek V3.2 `<think>` 安全提醒折叠、`Settlement` 工具锁定与 `AutoCompact` 同前缀分叉、有序黑板 JSON、FNV-1a 会话粘性 `llmpool` 与 `by_worker` 看板（命中率 **`~90% → 97%–99%+`**；新增 **`33` 项 `TestF405*`**） |
 | **内置 Mihomo 内核与代理收口** | Batch 58（`F406`） | 受控 `mihomo/` 旁路内核 + `/system/proxy` 工作台、`Worker → MITM → Mihomo` 串联、可选三态 LLM 代理、闭环修复 **14 项代理与设置冲突** + 8 规则实时冲突检测器（新增 **`32` 项 `TestF406*`**；**`20/20` Go + `22/22` `norma` 包 + `34/34` 静态路由**全绿） |
+| **Responses 缓存深化与异步 MITM / 进程托管** | Batch 59 – 61（`F407`–`F409`） | 异步 MITM 流量录制根治多 GB SQLite `reclaim()` 阻塞代理、`http_request` 模板修复与 Windows 直连 `NO_PROXY=*`、Windows Job Object 强绑定防孤儿 `mihomo.exe` + 60fps 折叠乐观切换 `ProxiesTab`、`prompt_cache_key` 粘性路由（400/422 透明回退）、Responses 中段提醒折叠、`MaxIdleConnsPerHost=128` 扩容、Worker 静态系统提示词跨意图共享与 `Compaction.PinnedContext` 及黑板尾部追加排序 |
 
-👉 **[点击查看完整 58 批次编年史与 108+14 项缺陷/冲突修复全档案（`HARDENING-LOG.md`）→](HARDENING-LOG.md)**
+👉 **[点击查看完整 61 批次编年史与 108+14 项缺陷/冲突修复全档案（`HARDENING-LOG.md`）→](HARDENING-LOG.md)**
 
 ---
 
@@ -155,9 +156,9 @@ flowchart TB
 
 > **运行前置要求**：**PostgreSQL 16+**（Windows 原生部署支持免安装绿色版自动初始化，Docker 部署已内置）及至少一个 **LLM API Key**（可通过环境变量预设，或启动后在 Web UI「系统 → LLM」可视化配置）。
 
-### 方式一：下载预编译单二进制包（最快上手 — `v0.4.2`）
+### 方式一：下载预编译单二进制包（最快上手 — `v0.4.3`）
 
-直接前往 **[GitHub Releases（`v0.4.2`）](https://github.com/zlinwzx147258/artex-continue/releases/latest)** 下载对应平台的零依赖单二进制发行包（已内嵌完整前端静态资源，无需安装 Go 或 Node.js）：支持 **`linux/amd64`**、**`linux/arm64`**、**`darwin/amd64`**、**`darwin/arm64`** 与 **`windows/amd64`**（附 `SHA256SUMS` 校验文件）。  
+直接前往 **[GitHub Releases（`v0.4.3`）](https://github.com/zlinwzx147258/artex-continue/releases/latest)** 下载对应平台的零依赖单二进制发行包（已内嵌完整前端静态资源，无需安装 Go 或 Node.js）：支持 **`linux/amd64`**、**`linux/arm64`**、**`darwin/amd64`**、**`darwin/arm64`** 与 **`windows/amd64`**（附 `SHA256SUMS` 校验文件）。  
 *（注：Windows 发行包 `.zip` 已完整内置 `artex.exe`、`start.bat`、`stop.bat` 与 `scripts\windows\*.ps1` 免 Docker 套件，配合下方绿色版 PostgreSQL 执行 `.\scripts\windows\install-win.ps1 -SkipBuild` 即可秒级初始化！）*
 
 ### 方式二：Windows 原生免 Docker 一键部署（Windows 用户强烈推荐）

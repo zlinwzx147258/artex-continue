@@ -5,7 +5,7 @@
 **A Crash-Resilient, Dual-Mode 24/7 Autonomous Multi-Agent Platform — Single Go Binary + PostgreSQL DAG + Next.js 16**
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v0.4.2-10b981?logo=github)](https://github.com/zlinwzx147258/artex-continue/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.4.3-10b981?logo=github)](https://github.com/zlinwzx147258/artex-continue/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Next.js](https://img.shields.io/badge/Next.js_16-React_19-black?logo=next.js)](web/package.json)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16+-336791?logo=postgresql&logoColor=white)](docker-compose.yml)
@@ -13,7 +13,7 @@
 [![KV Cache & Mihomo](https://img.shields.io/badge/KV_Cache_98%25%2B-Mihomo_Kernel-f59e0b)](#prefix-cache-engine--built-in-mihomo-routing)
 [![3-Layer Audit](https://img.shields.io/badge/3--Layer_Audit-550%2F550_Files_%C2%B7_108%2B14_Fixes-8b5cf6)](HARDENING-LOG.md)
 
-**English** | **[简体中文](README_ZH.md)** | **[Full Hardening Log (58 Batches · 108+14 Fixes)](HARDENING-LOG.md)**
+**English** | **[简体中文](README_ZH.md)** | **[Full Hardening Log (61 Batches · 108+14 Fixes)](HARDENING-LOG.md)**
 
 [Why ARTEX Continue?](#why-artex-continue) · [Architecture](#architecture) · [Dual-Mode & Prompts](#dual-mode-architecture--prompt-management) · [Prefix-Cache & Mihomo](#prefix-cache-engine--built-in-mihomo-routing) · [Hardening](#production-hardening-snapshot) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [API & Layout](#api-highlights--repository-layout) · [License](#origin-attribution--agpl-30-license)
 
@@ -21,7 +21,7 @@
 
 ---
 
-**ARTEX Continue (`artex-continue`)** is an open-source, deeply hardened continuation of the archived **ARTEX** multi-agent engine — packaged as a **zero-CGO single Go binary** (`go:embed` Next.js 16 / React 19 UI + embedded `norma` runtime + PostgreSQL 16+). It unifies **General Autonomous Work** (software engineering, deep research, data analysis, 24h operations) and **Authorized Security Assessment** on one crash-resilient 24/7 kernel, features a **DeepSeek / Multi-Provider `97%–99%+` KV Prefix-Cache Engine (`F405`)** and a **Built-in Mihomo Traffic Kernel with Optional LLM Routing (`F406`)**, runs **natively on Windows and Linux without Docker**, and incorporates **58 hardening batches** (**108 + 14 verified defect/conflict fixes** across a **100% `550/550`-file 3-layer code audit**).
+**ARTEX Continue (`artex-continue`)** is an open-source, deeply hardened continuation of the archived **ARTEX** multi-agent engine — packaged as a **zero-CGO single Go binary** (`go:embed` Next.js 16 / React 19 UI + embedded `norma` runtime + PostgreSQL 16+). It unifies **General Autonomous Work** (software engineering, deep research, data analysis, 24h operations) and **Authorized Security Assessment** on one crash-resilient 24/7 kernel, features a **DeepSeek / Multi-Provider `97%–99%+` KV Prefix-Cache Engine (`F405` + `F409`)** and a **Built-in Mihomo Traffic Kernel with Optional LLM Routing (`F406`–`F408`)**, runs **natively on Windows and Linux without Docker**, and incorporates **61 hardening batches** (**108 + 14 verified defect/conflict fixes** across a **100% `550/550`-file 3-layer code audit**).
 
 | Global Situational Dashboard | Persistent Exploration & Planning DAG |
 | :---: | :---: |
@@ -135,7 +135,7 @@ ARTEX Continue runs two purpose-built operating modes on one unified scheduling 
 
 ## Production Hardening Snapshot
 
-Compared to the archived `v0.3.15` snapshot, `artex-continue` (`v0.4.2`) has undergone **58 engineering batches** and a deterministic **3-layer (`L1` file / `L2` cross-module / `L3` system concurrency) audit across `550/550` (`100.0%`) production files**:
+Compared to the archived `v0.3.15` snapshot, `artex-continue` (`v0.4.3`) has undergone **61 engineering batches** and a deterministic **3-layer (`L1` file / `L2` cross-module / `L3` system concurrency) audit across `550/550` (`100.0%`) production files**:
 
 | Milestone Area | Scope | Verified Engineering Outcome |
 | :--- | :--- | :--- |
@@ -146,8 +146,9 @@ Compared to the archived `v0.3.15` snapshot, `artex-continue` (`v0.4.2`) has und
 | **Dual-Mode & Prompt Governance** | Batches 55–56 (`F403`–`F404`) | Zero-regression `general` + `security` Dual-Mode platform, `/system/prompts` Studio (13 built-in seeds, read-only `code_tail`, 11 templates, `dry_run` JSON packs), `/setup` & Zero-Docker Native Windows PowerShell 5.1/7+ suite |
 | **98%+ LLM Prefix-Cache Engine** | Batch 57 (`F405`) | Idle-gated chunked `MicroCompact`, DeepSeek V3.2 `<think>`-safe reminder folding, byte-stable `Settlement` & forked `AutoCompact`, ordered blackboard JSON, FNV-1a sticky `llmpool` & `by_worker` telemetry (`~90% → 97%–99%+` KV hit rate; **`33` `TestF405*` tests**) |
 | **Mihomo Kernel & Proxy Unification** | Batch 58 (`F406`) | Managed `mihomo/` sidecar + `/system/proxy` console, `Worker → MITM → Mihomo` chaining, opt-in 3-state LLM proxy, **14 proxy/settings conflict fixes** + live 8-rule detector (**`32` `TestF406*` tests**; **`20/20` Go + `22/22` `norma` pkgs + `34/34` static routes** green) |
+| **Responses Cache, Async MITM & Job Guard** | Batches 59–61 (`F407`–`F409`) | Async MITM recording queue (zero `reclaim()` proxy stalls), `http_request` template/dynamic fix & Windows direct `NO_PROXY=*`, Windows Job Object preventing orphan `mihomo.exe` + 60fps collapsible `ProxiesTab`, plus `prompt_cache_key` sticky routing (auto 400/422 fallback), Responses reminder folding, `MaxIdleConnsPerHost=128` keep-alive scaling, shared static Worker `SystemPrompt` + `Compaction.PinnedContext`, and append-only `graph_overview` |
 
-👉 **[Read the Complete 58-Batch Chronicle & 108+14 Fix Ledger →](HARDENING-LOG.md)**
+👉 **[Read the Complete 61-Batch Chronicle & 108+14 Fix Ledger →](HARDENING-LOG.md)**
 
 ---
 
@@ -155,9 +156,9 @@ Compared to the archived `v0.3.15` snapshot, `artex-continue` (`v0.4.2`) has und
 
 > **Requirements**: **PostgreSQL 16+** (portable zip auto-initialized on Windows, or bundled in Docker) and at least one **LLM API key** (configured via environment variables or visually in **System → LLM** after launch).
 
-### 1. Prebuilt Binaries (Fastest — `v0.4.2`)
+### 1. Prebuilt Binaries (Fastest — `v0.4.3`)
 
-Download the ready-to-run single binary archive (embedded Web UI, zero Node.js/Go build tools needed) for **`linux/amd64`**, **`linux/arm64`**, **`darwin/amd64`**, **`darwin/arm64`**, or **`windows/amd64`** (with `SHA256SUMS`) from **[GitHub Releases (`v0.4.2`)](https://github.com/zlinwzx147258/artex-continue/releases/latest)**.  
+Download the ready-to-run single binary archive (embedded Web UI, zero Node.js/Go build tools needed) for **`linux/amd64`**, **`linux/arm64`**, **`darwin/amd64`**, **`darwin/arm64`**, or **`windows/amd64`** (with `SHA256SUMS`) from **[GitHub Releases (`v0.4.3`)](https://github.com/zlinwzx147258/artex-continue/releases/latest)**.  
 *(The Windows release `.zip` already bundles `artex.exe`, `start.bat`, `stop.bat`, and `scripts\windows\*.ps1` — pair with portable PostgreSQL below and run `.\scripts\windows\install-win.ps1 -SkipBuild`!)*
 
 ### 2. Windows Native — Zero Docker (Recommended on Windows)

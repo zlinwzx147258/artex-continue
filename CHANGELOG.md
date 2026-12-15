@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-16 (artex-continue)
+
+### Responses API 前缀缓存深化、异步 MITM 录制与 Mihomo 进程/UI 稳定性加固（Batch 59–61 / F407–F409）
+
+#### 新增与优化
+- **`openai-responses` 与高并发前缀缓存深化（Batch 61 / F409）**：
+  - **官方 `prompt_cache_key` 粘性分片路由与 400/422 透明回退**：基于会话 ID 在 `transcript.WithSessionID` 自动派生 `<=64` 字节 ASCII `prompt_cache_key` 注入 `/v1/responses` 与 `/v1/chat/completions` 请求体，引导多副本推理集群将同一会话连续轮次稳定路由到同一 KV 缓存分片；若严格网关返回 400/422 拒收，自动剥离重试一次并记忆该端点（零兼容风险）。
+  - **补齐 `openai-responses` 中段提醒折叠与缓存读数回退**：`toResponsesInput` 将纯文本 `IsHarnessInjected`（`TodoReminder`、`SkillInvocation`、任务通知、`Settlement`）折叠追加至紧前 `function_call_output.Output`，防止推理模型跨轮剥离历史思考块；`orUsage` 同步支持 `prompt_cache_hit_tokens` 回退解析。
+  - **高并发 HTTP Keep-Alive 连接池扩容**：将 `agent/provider.go` 与 `norma/llm/provider.go` 传输层由 Go 默认 `MaxIdleConnsPerHost=2` 上调至 `MaxIdleConns=256`、`MaxIdleConnsPerHost=128`、`IdleConnTimeout=90s`，避免多 Worker 高并发时每轮重建 TCP/TLS 触发四层负载均衡副本漂移。
+  - **Worker 静态系统提示词跨意图共享与压缩锚定**：将每意图动态尾段（`runDir` / 意图描述 / 目标资产）迁出共享 `SystemPrompt` 并置于首条用户消息 `graph_overview` 尾部，同时通过新增的 `compaction.Config.PinnedContext` 在 `AutoCompact` 后逐字重注入（并向后兼容旧 transcript 续跑自动补注），使并发新 Worker 首轮可完整复用 `instructions + tools + graph_overview` 共享前缀。
+  - **黑板概览慢变前置与尾部追加排序**：`graphOverviewOrdered` 将低频 `findings`/`deliverables` 移至高频 `facts`/`recent_facts` 之前；`goals`、`hints`、`cold_digests`、`finding_list`、`deliverable_list` 与 `recent_facts` 选定窗口改为 `id ASC` 尾部追加顺序，减少 Planner 跨唤醒前缀击穿。
+- **Mihomo 生命周期防孤儿加固与流畅节点切换体验（Batch 60 / F408）**：
+  - **Windows Job Object 子进程强绑定**：新增纯标准库 `mihomo/proc_windows.go`（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），确保 `artex.exe` 被强制终止时内核自动回收托管 `mihomo.exe`，杜绝残留孤儿进程占死代理端口；启动日志遇 `Can't find MMDB` 时追加含工作目录的可操作 `Country.mmdb` 提示；`scripts/stop-artex.ps1` 增加严格匹配 `<TargetDir>\mihomo\` 前缀的兜底清理。
+  - **60fps 折叠式与乐观更新 `ProxiesTab`**：`/system/proxy` 节点页默认仅展开首个主 `Selector` 分组，支持折叠/全部展开与搜索自动展开、点击切换节点即刻乐观更新并在失败时回滚，禁用自动策略组误点击；顶部流量轮询降频至 `10s` 且页面隐藏时暂停。
+
+#### 修复的问题
+- **异步 MITM 流量录制流水线（Batch 59 / F407b）**：`traffic/traffic.go` 的 `sink.Response()` 改为深拷贝快照投递有界异步队列（`recCh(1024)`）由后台 `recLoop` 落库，彻底根治多 GB SQLite 触发 FTS5 `reclaim()` 持锁期间阻塞本地 MITM 代理（`127.0.0.1:8788`）导致请求超时的故障。
+- **自定义 `http_request` 工具与 Windows 显式直连修复（Batch 59 / F407）**：修复 `server/customtool.go` 未渲染 `method`/`proxy` 模板、发送空模板 header、空模板 body 仍附带 Reader 以及忽略动态 `headers`/`timeout_ms`/`use_recording_proxy` 的 5 项缺陷；`agent/worker.go` 显式直连模式同步注入 `NO_PROXY=*` / `no_proxy=*`，防止 Windows 注册表系统代理劫持直连子进程。
+- **更新卡片代理提示与日志链接修正**：在线更新报错时的代理配置指引对齐指向 `/system/proxy`，同步修正更新日志版本对比链接。
+
 ## [0.4.2] - 2026-12-15 (artex-continue)
 
 ### DeepSeek 与 LLM 前缀缓存深度优化（Batch 57 / F405）
@@ -951,7 +971,11 @@
 - [@Autumn-27](https://github.com/Autumn-27)
 - [@neouks](https://github.com/neouks)
 
-[Unreleased]: https://github.com/zlinwzx147258/artex-continue/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/zlinwzx147258/artex-continue/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/zlinwzx147258/artex-continue/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/zlinwzx147258/artex-continue/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/zlinwzx147258/artex-continue/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/zlinwzx147258/artex-continue/releases/tag/v0.4.0
 [0.3.10]: https://github.com/Autumn-27/ARTEX/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/Autumn-27/ARTEX/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/Autumn-27/ARTEX/compare/v0.3.7...v0.3.8
